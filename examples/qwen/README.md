@@ -15,9 +15,20 @@ python3 templates/qwen3_5_bf16_to_channel.py \
   --quant-type int8
 ```
 
-### Qwen4-35B-A3B 混合精度 GPTQ W4A8
+### Qwen3.8-Flash-Next W4A8 计划检查
 
-在仓库根目录运行：
+在仓库根目录运行以下命令，对比原始模型的 RTN 量化计划与参考 SlimQuant 权重。
+模块集合、位宽或排除规则不一致时，命令返回非零状态码。
+
+```bash
+python tools/_check_qwen38_plan.py \
+  --model /path/to/Qwen3.8-Flash-Next \
+  --ref /path/to/Qwen3.8-Flash-Next-Mixed-w4a8
+```
+
+### Qwen4-35B-A3B
+
+推荐 Mixed-W4A8 GPTQ → compressed-tensors（路由专家 INT4；q/k/v、shared_expert、linear_attn qkv/z 为 INT8；MTP 专家 `--mtp-int4` RTN）：
 
 ```bash
 bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-compressed-tensors.sh \
@@ -25,3 +36,5 @@ bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-compressed-ten
   --save-dir /path/to/intermediate-gptq \
   --packed-dir /path/to/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors
 ```
+
+其余 fused_RTN / SlimQuant 入口、方案对比与使用规则见 [Qwen4-35B-A3B/README.md](./Qwen4-35B-A3B/README.md)。
