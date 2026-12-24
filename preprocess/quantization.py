@@ -4,14 +4,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from dataclasses import asdict
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 
 import torch
 
-from preprocess.fused_RTN.rtn import rtn_channelwise, rtn_channelwise_fp8, ssz_channelwise
+from preprocess.fused_RTN.rtn import (
+    rtn_channelwise,
+    rtn_channelwise_fp8,
+    ssz_channelwise,
+)
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,8 @@ class QuantSpec:
     weight_method: str = "rtn"
     ssz_step: int = 10
     ssz_keep_codes: bool = False
+    # The resident LightOp deployment has a BF16 GEMM epilogue.
+    bf16_output: bool = False
 
     def __post_init__(self):
         if self.bits not in (None, 4, 8):
@@ -38,26 +43,48 @@ class QuantSpec:
             raise ValueError("SSZ is an integer weight method and cannot be used with FP8")
         if self.ssz_keep_codes and (self.bits != 4 or self.weight_method != "ssz"):
             raise ValueError("ssz_keep_codes requires W4 SSZ")
+        if self.bf16_output and (self.bits is None or self.weight_dtype != "int8"):
+            raise ValueError("BF16 integer GEMM output requires an integer projection")
+
+    def as_plan_entry(self):
+        """Omit the optional LightOp epilogue for older activation-cache readers."""
+        fields = asdict(self)
+        if not self.bf16_output:
+            fields.pop("bf16_output")
+        return fields
 
     def ssz_codes_and_scale(self, tensor):
         return ssz_channelwise(
-            tensor, self.bits,
+            tensor,
+            self.bits,
             step=self.ssz_step,
             round_scale_bf16=self.round_scale_bf16,
             keep_codes=self.ssz_keep_codes,
         )
 
     @torch.no_grad()
+    def codes_and_scale(self, tensor):
+        if self.bits is None:
+            raise ValueError("floating projection has no integer codes")
+        if self.weight_dtype == "fp8":
+            return rtn_channelwise_fp8(tensor, round_scale_bf16=self.round_scale_bf16)
+        if self.weight_method == "ssz":
+            return self.ssz_codes_and_scale(tensor)
+        return rtn_channelwise(tensor, self.bits, round_scale_bf16=self.round_scale_bf16)
+
+    @torch.no_grad()
     def weight(self, tensor):
         if self.bits is None:
             return tensor.float()
-        if self.weight_dtype == "fp8":
-            codes, scale = rtn_channelwise_fp8(tensor, round_scale_bf16=self.round_scale_bf16)
-        elif self.weight_method == "ssz":
-            codes, scale = self.ssz_codes_and_scale(tensor)
-        else:
-            codes, scale = rtn_channelwise(tensor, self.bits, round_scale_bf16=self.round_scale_bf16)
+        codes, scale = self.codes_and_scale(tensor)
         return codes.float() * scale
+
+    def simulate_gemm(self, activation, weight):
+        """Apply the deployed scaling order to uncompressed signed codes."""
+        a, sa = activation
+        w, sw = weight
+        out = (a.float() @ w.float().T) * sa * sw.T
+        return out.bfloat16().float() if self.bf16_output else out
 
     @torch.no_grad()
     def pack(self, tensor, *, chunk_rows: int = 0):
@@ -70,6 +97,7 @@ class QuantSpec:
         if self.bits is None:
             raise ValueError("cannot pack a floating QuantSpec")
         from preprocess.fused_RTN.rtn import pack_slimquant_rtn
+
         return pack_slimquant_rtn(
             tensor,
             self.bits,
@@ -103,34 +131,47 @@ def quantize_int8_sym(tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
     in the shared quantization module prevents Smooth/AWQ search, online replay
     and the final pack verifier from silently using different ranges.
     """
+    codes, scale = int8_codes_and_scale(tensor, dim)
+    return codes.float() * scale
+
+
+@torch.no_grad()
+def int8_codes_and_scale(tensor, dim=-1):
     tensor = tensor.float()
     scale = tensor.abs().amax(dim=dim, keepdim=True).clamp(min=1e-12) / 127.0
     codes = torch.round(tensor / scale).clamp(-127, 127)
-    return codes * scale
+    return codes.to(torch.int8), scale
 
 
-def module_spec(ctx, module, *, default_bits=8, default_weight_method="rtn",
-                default_ssz_step=10, use_plan=True):
+def module_spec(
+    ctx, module, *, default_bits=8, default_weight_method="rtn", default_ssz_step=10, use_plan=True
+):
     """Unplanned consumers stay floating, but still receive equivalence scales."""
     specs = ctx.extras.get("quant_specs")
     if specs is not None and use_plan:
         return specs.get(module, QuantSpec(bits=None))
-    return QuantSpec(bits=default_bits, weight_method=default_weight_method,
-                     ssz_step=int(default_ssz_step))
+    return QuantSpec(bits=default_bits, weight_method=default_weight_method, ssz_step=int(default_ssz_step))
 
 
 def plan_specs(plan, round_scale_bf16):
     method_for = getattr(plan, "method_for", lambda _name: "rtn")
     step_for = getattr(plan, "ssz_step_for", lambda _name: 10)
     keep_int4 = getattr(plan, "ssz_keep_int4_codes", False)
-    return {name: QuantSpec(bits, round_scale_bf16, plan.weight_dtype,
-                            method_for(name), step_for(name),
-                            ssz_keep_codes=keep_int4 and bits == 4)
-            for name, bits in plan.bits.items()}
+    return {
+        name: QuantSpec(
+            bits,
+            round_scale_bf16,
+            plan.weight_dtype,
+            method_for(name),
+            step_for(name),
+            ssz_keep_codes=keep_int4 and bits == 4,
+        )
+        for name, bits in plan.bits.items()
+    }
 
 
 def specs_digest(specs):
-    payload = {name: asdict(spec) for name, spec in sorted(specs.items())}
+    payload = {name: spec.as_plan_entry() for name, spec in sorted(specs.items())}
     # Separate Kimi's strict SSZ stopping rule from older tolerance-based
     # caches, without invalidating plans that do not use this mode.
     for fields in payload.values():

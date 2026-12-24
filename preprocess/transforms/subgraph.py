@@ -9,8 +9,9 @@ targets, search consumers and absorption use the same set of modules.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Iterable, List, Sequence
+from typing import Any
 
 from preprocess.transforms.absorb import (
     expand_module_globs,
@@ -63,18 +64,30 @@ OVSubgraph = Subgraph
 NonFusionSubgraph = Subgraph
 
 
-def _allowed(name: str, include: Sequence[str], exclude: Sequence[str]) -> bool:
-    return (not include or match_include(name, include)) and not match_include(name, exclude)
+_PRIORITY = {"up-down": 1, "ov": 2, "linear-linear": 3, "norm-linear": 4, "non-fusion": 5}
 
 
-def _append_unique(out: List[Subgraph], seen: set[tuple], graph: Subgraph) -> None:
+def _selected(modules, include, exclude):
+    # The inverse scale must reach *every* consumer. Excluding even one
+    # sibling therefore makes the entire compensation group ineligible.
+    def matches(name, patterns):
+        return match_include(name, patterns) or match_include(name + ".weight", patterns)
+
+    if exclude and any(matches(name, exclude) for name in modules):
+        return False
+    return include is None or any(matches(name, include) for name in modules)
+
+
+def _append_unique(out: list[Subgraph], seen: set[tuple], graph: Subgraph) -> None:
     key = (graph.kind, graph.source, graph.targets)
     if key not in seen:
         seen.add(key)
         out.append(graph)
 
 
-def resolve_subgraphs(weights, ctx, cfg: dict[str, Any], *, kinds: Iterable[str] | None = None) -> List[Subgraph]:
+def resolve_subgraphs(
+    weights, ctx, cfg: dict[str, Any], *, kinds: Iterable[str] | None = None
+) -> list[Subgraph]:
     """Resolve all adapter-declared subgraphs selected by a recipe.
 
     ``nonfusion_include`` is intentionally separate from ``include``. A static
@@ -90,11 +103,14 @@ def resolve_subgraphs(weights, ctx, cfg: dict[str, Any], *, kinds: Iterable[str]
     if isinstance(raw_enabled, str):
         raw_enabled = (raw_enabled,)
     enabled = {str(kind).lower() for kind in raw_enabled}
-    include_raw = cfg.get("include") or []
+    unknown = enabled.difference(_PRIORITY, {"nonfusion"})
+    if unknown:
+        raise ValueError(f"unknown Flex subgraph types: {sorted(unknown)}")
+    include_raw = cfg.get("include")
     exclude_raw = cfg.get("exclude") or []
-    include = [include_raw] if isinstance(include_raw, str) else list(include_raw)
+    include = [include_raw] if isinstance(include_raw, str) else include_raw
     exclude = [exclude_raw] if isinstance(exclude_raw, str) else list(exclude_raw)
-    out: List[Subgraph] = []
+    out: list[Subgraph] = []
     seen: set[tuple] = set()
 
     if "norm-linear" in enabled:
@@ -110,7 +126,7 @@ def resolve_subgraphs(weights, ctx, cfg: dict[str, Any], *, kinds: Iterable[str]
             local_present = tuple(c for c in all_consumers if weights.weight_key(c) is not None)
             if not local_present or not ctx.owns_module(norm):
                 continue
-            if not (_allowed(norm, include, exclude) or any(_allowed(c, include, exclude) for c in all_consumers)):
+            if not _selected((norm, *all_consumers), include, exclude):
                 continue
             # Keep the complete adapter consumer list.  EP ranks need the
             # remote names to detect a shared Norm and synchronize statistics;
@@ -121,19 +137,19 @@ def resolve_subgraphs(weights, ctx, cfg: dict[str, Any], *, kinds: Iterable[str]
         for source, target in adapter.build_linear_pairs(ctx.text_config):
             if not ctx.owns_module(source) or not ctx.owns_module(target):
                 continue
-            if not (_allowed(source, include, exclude) or _allowed(target, include, exclude)):
+            if not _selected((source, target), include, exclude):
                 continue
             if weights.weight_key(source) is None or weights.weight_key(target) is None:
                 continue
             _append_unique(out, seen, Subgraph("linear-linear", source, (target,)))
 
     if "up-down" in enabled:
-        for key in expand_module_globs(weights, include):
+        for key in weights.names():
             source = module_name_from_weight(key)
             target = adapter.resolve_up_down(source)
-            if target is None or not ctx.owns_module(source):
+            if target is None or not ctx.owns_module(source) or not ctx.owns_module(target):
                 continue
-            if match_include(source, exclude) or match_include(target, exclude):
+            if not _selected((source, target), include, exclude):
                 continue
             if weights.weight_key(target) is None:
                 continue
@@ -144,33 +160,48 @@ def resolve_subgraphs(weights, ctx, cfg: dict[str, Any], *, kinds: Iterable[str]
             source, target = pair["source"], pair["target"]
             if not ctx.owns_module(source) or not ctx.owns_module(target):
                 continue
-            if not (_allowed(source, include, exclude) or _allowed(target, include, exclude)):
+            if not _selected((source, target), include, exclude):
                 continue
             if weights.weight_key(source) is None or weights.weight_key(target) is None:
                 continue
-            _append_unique(out, seen, Subgraph("ov", source, (target,), dict(pair)))
+            method = cfg.get("group_method", pair.get("group_method", "mean"))
+            if method not in ("mean", "max"):
+                raise ValueError("OV group_method must be mean or max")
+            _append_unique(out, seen, Subgraph("ov", source, (target,), dict(pair, group_method=method)))
 
         # An explicitly selected OV pair replaces the KV norm edge. Otherwise
         # the same projection would participate in two Smooth compensations.
         ov_sources = {graph.source for graph in out if graph.kind == "ov"}
-        out = [graph for graph in out if not (
-            graph.kind == "norm-linear" and len(graph.targets) == 1 and graph.targets[0] in ov_sources
-        )]
+        out = [
+            graph
+            for graph in out
+            if not (
+                graph.kind == "norm-linear" and len(graph.targets) == 1 and graph.targets[0] in ov_sources
+            )
+        ]
 
     if "non-fusion" in enabled or "nonfusion" in enabled:
         patterns_raw = cfg.get("nonfusion_include") or []
         patterns = [patterns_raw] if isinstance(patterns_raw, str) else list(patterns_raw)
         for key in expand_module_globs(weights, patterns):
             target = module_name_from_weight(key)
-            if not ctx.owns_module(target) or match_include(target, exclude):
+            if not ctx.owns_module(target) or not _selected((target,), None, exclude):
                 continue
-            _append_unique(out, seen, Subgraph("non-fusion", None, (target,),
-                                               {"runtime_hook": cfg.get("nonfusion_runtime_hook")}))
+            _append_unique(
+                out,
+                seen,
+                Subgraph("non-fusion", None, (target,), {"runtime_hook": cfg.get("nonfusion_runtime_hook")}),
+            )
 
-    return out
+    return sorted(out, key=lambda graph: _PRIORITY[graph.kind])
 
 
 __all__ = [
-    "Subgraph", "NormLinearSubgraph", "LinearLinearSubgraph",
-    "UpDownSubgraph", "OVSubgraph", "NonFusionSubgraph", "resolve_subgraphs",
+    "LinearLinearSubgraph",
+    "NonFusionSubgraph",
+    "NormLinearSubgraph",
+    "OVSubgraph",
+    "Subgraph",
+    "UpDownSubgraph",
+    "resolve_subgraphs",
 ]

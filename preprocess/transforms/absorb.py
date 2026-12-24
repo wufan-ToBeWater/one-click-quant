@@ -1,10 +1,12 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Shared smooth-scale absorb helpers (UpDown / NormLinear)."""
 
 from __future__ import annotations
 
 import fnmatch
 import re
-from typing import Iterable, List, Optional, Sequence
+from collections.abc import Iterable, Sequence
 
 import torch
 from loguru import logger
@@ -34,7 +36,7 @@ def match_include(name: str, patterns: Sequence[str]) -> bool:
     return any(_pattern_matches(name, pat) for pat in patterns)
 
 
-def expand_module_globs(weights: WeightStore, patterns: Sequence[str], suffix: str = ".weight") -> List[str]:
+def expand_module_globs(weights: WeightStore, patterns: Sequence[str], suffix: str = ".weight") -> list[str]:
     """Return tensor names whose module path matches any pattern.
 
     Matches both ``{mod}{suffix}`` (default ``.weight``) and bare fused keys
@@ -183,9 +185,7 @@ def absorb_up_down(
     wd = require_float_weight(weights, down_key, "absorb_up_down")
     inter = wu.shape[0]
     if wd.shape[1] != inter:
-        raise ValueError(
-            f"up-down shape mismatch: {up_module} out={inter}, {down_module} in={wd.shape[1]}"
-        )
+        raise ValueError(f"up-down shape mismatch: {up_module} out={inter}, {down_module} in={wd.shape[1]}")
     s = scales.float().reshape(-1).to(wu.device).clamp(min=1e-5)
     if s.numel() != inter:
         raise ValueError(f"up-down scales length {s.numel()} != intermediate {inter}")
@@ -254,36 +254,78 @@ def scale_last_dim(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return (weight.float() * s.view(*view)).to(dtype=weight.dtype)
 
 
+def group_ov_scales(scales, *, heads, value_dim, num_key_value_heads=None, group_method=None):
+    """Tie the scales of O columns that share a value head, before scoring."""
+    if group_method is None or num_key_value_heads is None:
+        return scales
+    kv_heads = int(num_key_value_heads)
+    if kv_heads <= 0 or heads % kv_heads:
+        raise ValueError("MLA OV heads must be divisible by num_key_value_heads")
+    if group_method not in ("max", "mean"):
+        raise ValueError("OV group_method must be max or mean")
+    ratio = heads // kv_heads
+    if ratio == 1:
+        return scales
+    grouped = scales.reshape(kv_heads, ratio, value_dim)
+    grouped = grouped.amax(1) if group_method == "max" else grouped.mean(1)
+    return grouped.repeat_interleave(ratio, dim=0).reshape(-1)
+
+
 @torch.no_grad()
-def absorb_mla_ov(weights, source, target, scales, *, heads, key_dim, value_dim,
-                  num_key_value_heads=None, group_method=None):
-    """Scale only MLA value rows; projected keys and attention scores stay intact."""
+def absorb_mla_ov(
+    weights,
+    source,
+    target,
+    scales,
+    *,
+    heads,
+    key_dim,
+    value_dim,
+    num_key_value_heads=None,
+    group_method=None,
+    source_heads=None,
+):
+    """Scale fused MLA value rows or the distinct V heads of GQA."""
     src_key, dst_key = weights.weight_key(source), weights.weight_key(target)
     if src_key is None or dst_key is None:
         raise ValueError("MLA OV requires both source and target")
     src = require_float_weight(weights, src_key, "MLA OV")
     dst = require_float_weight(weights, dst_key, "MLA OV")
     s = scales.float().reshape(-1).to(src.device)
-    if (heads <= 0 or value_dim <= 0 or key_dim < 0 or src.dim() != 2 or dst.dim() != 2
-            or src.shape[0] != heads * (key_dim + value_dim)
-            or dst.shape[1] != heads * value_dim or s.numel() != dst.shape[1]
-            or not torch.isfinite(s).all() or not (s > 0).all()):
+    source_heads = heads if source_heads is None else source_heads
+    if (
+        heads <= 0
+        or source_heads <= 0
+        or heads % source_heads
+        or value_dim <= 0
+        or key_dim < 0
+        or src.dim() != 2
+        or dst.dim() != 2
+        or src.shape[0] != source_heads * (key_dim + value_dim)
+        or dst.shape[1] != heads * value_dim
+        or s.numel() != dst.shape[1]
+        or not torch.isfinite(s).all()
+        or not (s > 0).all()
+    ):
         raise ValueError("invalid MLA OV layout or scales")
-    if group_method in ("max", "mean") and num_key_value_heads is not None:
-        kv_heads = int(num_key_value_heads)
-        if kv_heads <= 0 or heads % kv_heads:
-            raise ValueError("MLA OV heads must be divisible by num_key_value_heads")
-        ratio = heads // kv_heads
-        grouped = s.reshape(heads, value_dim).reshape(kv_heads, ratio, value_dim)
-        grouped = grouped.amax(1) if group_method == "max" else grouped.mean(1)
-        s = grouped.repeat_interleave(ratio, dim=0).reshape(-1)
-    view = src.float().reshape(heads, key_dim + value_dim, -1).clone()
-    view[:, key_dim:] /= s.reshape(heads, value_dim, 1)
+    s = group_ov_scales(
+        s,
+        heads=heads,
+        value_dim=value_dim,
+        num_key_value_heads=num_key_value_heads,
+        group_method=group_method,
+    )
+    grouped = s.view(source_heads, heads // source_heads, value_dim)
+    if source_heads != heads and not torch.equal(grouped, grouped[:, :1].expand_as(grouped)):
+        raise ValueError("GQA output columns sharing one value head require identical scales")
+    v_scale = grouped[:, 0]
+    view = src.float().reshape(source_heads, key_dim + value_dim, -1).clone()
+    view[:, key_dim:] /= v_scale.unsqueeze(-1)
     bias_key = source + ".bias"
     bias = None
     if weights.has(bias_key):
-        bias = weights.get(bias_key).float().reshape(heads, key_dim + value_dim).clone()
-        bias[:, key_dim:] /= s.reshape(heads, value_dim)
+        bias = weights.get(bias_key).float().reshape(source_heads, key_dim + value_dim).clone()
+        bias[:, key_dim:] /= v_scale
     weights.set(src_key, view.reshape_as(src).to(src.dtype))
     weights.set(dst_key, scale_last_dim(dst, s))
     if bias is not None:
@@ -383,9 +425,7 @@ def absorb_gemma_tied_hc(
     s = scales_h.float().reshape(-1).clamp(min=1e-5)
     s_wide = s.repeat(hc)
     if nw.dim() != 1 or nw.numel() != s_wide.numel():
-        raise ValueError(
-            f"{norm_module}: norm dim {tuple(nw.shape)} != hc*hidden {s_wide.numel()}"
-        )
+        raise ValueError(f"{norm_module}: norm dim {tuple(nw.shape)} != hc*hidden {s_wide.numel()}")
     for lin in wide_modules:
         key = weights.weight_key(lin)
         if key is None:
@@ -409,7 +449,7 @@ def absorb_scales_linear(
     linear_module: str,
     scales: torch.Tensor,
     *,
-    pred_modules: Optional[Iterable[str]] = None,
+    pred_modules: Iterable[str] | None = None,
     pred_is_norm: bool = False,
 ) -> None:
     """Deprecated wrapper: NormLinear-style absorb for a single linear + optional Norm pred."""

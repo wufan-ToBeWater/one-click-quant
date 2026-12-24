@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Qwen3.8-Flash-Next / qwen4_exp preprocess adapter.
 
 Weight layout (HF ``Qwen4ExpForConditionalGeneration``)::
@@ -35,12 +37,12 @@ Implications for preprocess:
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from preprocess.adapters.base import ModelAdapter
 
 
-def _tc(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _tc(cfg: dict[str, Any]) -> dict[str, Any]:
     """Prefer nested ``text_config`` (VL wrapper) when present."""
     tc = cfg.get("text_config")
     return tc if isinstance(tc, dict) else cfg
@@ -50,7 +52,7 @@ def _layer_prefix(i: int) -> str:
     return f"model.language_model.layers.{i}"
 
 
-def _is_full_attn_layer(cfg: Dict[str, Any], layer_idx: int) -> bool:
+def _is_full_attn_layer(cfg: dict[str, Any], layer_idx: int) -> bool:
     """``full_attention_interval``: full self_attn when ``(i+1) % interval == 0``."""
     interval = int(cfg.get("full_attention_interval") or 4)
     if interval <= 0:
@@ -58,7 +60,7 @@ def _is_full_attn_layer(cfg: Dict[str, Any], layer_idx: int) -> bool:
     return (layer_idx + 1) % interval == 0
 
 
-def _attn_inputs(prefix: str, full: bool) -> List[str]:
+def _attn_inputs(prefix: str, full: bool) -> list[str]:
     if full:
         attn = f"{prefix}.self_attn"
         return [
@@ -76,7 +78,7 @@ def _attn_inputs(prefix: str, full: bool) -> List[str]:
     ]
 
 
-def _mlp_inputs(prefix: str) -> List[str]:
+def _mlp_inputs(prefix: str) -> list[str]:
     return [
         f"{prefix}.mlp.gate",
         f"{prefix}.mlp.shared_expert.gate_proj",
@@ -100,9 +102,9 @@ class Qwen38FlashNextAdapter(ModelAdapter):
 
     def build_ln_fuse_map(
         self,
-        cfg: Dict[str, Any],
-        num_layers: Optional[int] = None,
-    ) -> Dict[str, List[str]]:
+        cfg: dict[str, Any],
+        num_layers: int | None = None,
+    ) -> dict[str, list[str]]:
         """Only Norm→Linear paths with no elementwise reuse of the normed vector.
 
         All ``hc_norm`` entries are omitted: mix consumes ``hyper_input_normed``
@@ -116,14 +118,14 @@ class Qwen38FlashNextAdapter(ModelAdapter):
 
     def _hc_smooth_consumers(
         self,
-        cfg: Dict[str, Any],
-        num_layers: Optional[int] = None,
-    ) -> Dict[str, List[str]]:
+        cfg: dict[str, Any],
+        num_layers: int | None = None,
+    ) -> dict[str, list[str]]:
         """Wide Linear consumers of each ``hc_norm`` for Smooth only (not QuaRot fuse)."""
         cfg = _tc(cfg)
         if num_layers is None:
             num_layers = int(cfg["num_hidden_layers"])
-        out: Dict[str, List[str]] = {}
+        out: dict[str, list[str]] = {}
 
         def add_hc(module_prefix: str, *, combine: bool) -> None:
             consumers = [f"{module_prefix}.input_mix_weight_down"]
@@ -140,27 +142,27 @@ class Qwen38FlashNextAdapter(ModelAdapter):
         # Final mixers intentionally absent: no hidden partners (shared lm_head).
         return out
 
+    def build_norm_linear_map(self, cfg, num_layers=None):
+        return {
+            **self.build_ln_fuse_map(cfg, num_layers),
+            **self._hc_smooth_consumers(cfg, num_layers),
+        }
+
     def resolve_norm_linear(
         self,
         seed_module: str,
-        cfg: Dict[str, Any],
+        cfg: dict[str, Any],
         *,
-        num_layers: Optional[int] = None,
+        num_layers: int | None = None,
     ):
         # Smooth groups differ from QuaRot fuse: hc_norm stays unfused but still
         # absorbs a tied Smooth scale into wide + hidden partners.
         if seed_module == "mtp.pre_fc_norm_hidden":
             # Shared fc_hidden cannot take a per-channel 10240 fold; partners only.
             return seed_module, []
-        hc_map = self._hc_smooth_consumers(cfg, num_layers=num_layers)
-        if seed_module in hc_map:
-            return seed_module, list(hc_map[seed_module])
-        for norm, consumers in hc_map.items():
-            if seed_module in consumers:
-                return norm, list(consumers)
         return super().resolve_norm_linear(seed_module, cfg, num_layers=num_layers)
 
-    def hidden_smooth_partners(self, norm_module: str, cfg: Dict[str, Any]) -> List[str]:
+    def hidden_smooth_partners(self, norm_module: str, cfg: dict[str, Any]) -> list[str]:
         """Hidden-size linears that read the mix output of this hc_norm."""
         cfg = _tc(cfg)
         attn_suf = ".attn_hyper_connection.hc_norm"
@@ -186,12 +188,12 @@ class Qwen38FlashNextAdapter(ModelAdapter):
 
     def build_rotate_pairs(
         self,
-        cfg: Dict[str, Any],
+        cfg: dict[str, Any],
         *,
         block_size: int = 32,
-        num_layers: Optional[int] = None,
-        num_experts: Optional[int] = None,
-    ) -> Tuple[List[Tuple[Dict[str, str], Dict[str, str]]], Dict[str, Any]]:
+        num_layers: int | None = None,
+        num_experts: int | None = None,
+    ) -> tuple[list[tuple[dict[str, str], dict[str, str]]], dict[str, Any]]:
         """Empty rotate maps: residual is HC 4×H with unfused Gemma ``hc_norm``.
 
         Hadamard does not commute with diagonal ``(1+γ)``. Rotating only
@@ -202,12 +204,12 @@ class Qwen38FlashNextAdapter(ModelAdapter):
         del num_layers, num_experts
         cfg = _tc(cfg)
         hidden = int(cfg["hidden_size"])
-        meta: Dict[str, Any] = {
+        meta: dict[str, Any] = {
             "rot": {"size": hidden, "mode": "hadamard", "block_size": block_size},
         }
         return [({}, {})], meta
 
-    def resolve_up_down(self, up_module: str) -> Optional[str]:
+    def resolve_up_down(self, up_module: str) -> str | None:
         """``shared_expert.up_proj→down_proj``; fused ``experts.gate_up_proj→down_proj``."""
         m = re.match(r"(.*\.mlp\.shared_expert)\.up_proj$", up_module)
         if m:

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Channel-wise RTN/SSZ quantization + slimquant_w4a8 packing.
 
 Math mirrors ``utils/MoE-Quant/src/quant_utils.find_quantization_meta`` (the
@@ -37,19 +39,17 @@ match the scheme it claims, so the adapter decides via
 
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 
 __all__ = [
-    "dequant_slimquant",
     "chunk_rows_for",
+    "dequant_slimquant",
     "pack_fp8_rtn",
     "pack_int4_nibbles",
     "pack_slimquant_rtn",
     "rtn_channelwise",
-    "ssz_channelwise",
     "rtn_channelwise_fp8",
+    "ssz_channelwise",
 ]
 
 
@@ -72,9 +72,7 @@ def _qmax_pos(bits: int) -> float:
 def _as_rows(weight: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
     """``[..., N, K]`` -> ``([N', K], prefix_shape)``; the channel axis is last."""
     if weight.dim() < 2:
-        raise ValueError(
-            f"RTN expects a weight with rank >= 2, got {tuple(weight.shape)}"
-        )
+        raise ValueError(f"RTN expects a weight with rank >= 2, got {tuple(weight.shape)}")
     return weight.reshape(-1, weight.shape[-1]), tuple(weight.shape[:-1])
 
 
@@ -116,6 +114,7 @@ def ssz_channelwise(
     step: int = 10,
     round_scale_bf16: bool = True,
     keep_codes: bool = False,
+    modelslim: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return per-output-channel Scan-Scale-Zero quantisation parameters.
 
@@ -127,6 +126,7 @@ def ssz_channelwise(
     With ``keep_codes``, use the Kimi reference rule: continue while any
     channel improves, then round only the stored scale. The default uses
     the ModelSlim tolerances and recomputes codes from the storage scale.
+    ModelSlim search also stops *before* accepting the converged update.
     """
     if int(step) < 1:
         raise ValueError(f"SSZ step must be positive, got {step}")
@@ -134,6 +134,8 @@ def ssz_channelwise(
     qmax_pos = _qmax_pos(bits)
     w = rows.to(dtype=torch.float32)
     scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / qmax_pos
+    if modelslim:
+        scale = scale.clamp_min(torch.finfo(torch.float32).eps)
     q = torch.round(w / scale).clamp(-qmax_pos - 1, qmax_pos)
     best_scale = scale.clone()
     best_q = q.clone()
@@ -158,11 +160,13 @@ def ssz_channelwise(
                 delta / best_mse.clamp(min=1e-4) < 1e-10,
                 delta.abs() < 1e-10,
             ).all()
+        if modelslim and bool(converged):
+            break
         best_scale = torch.where(improved, current_scale, best_scale)
         best_q = torch.where(improved, current_q, best_q)
         best_mse = torch.where(improved, current_mse, best_mse)
         q = current_q
-        if bool(converged):
+        if not modelslim and bool(converged):
             break
 
     # Search, online replay and packing all consume this same pair.
@@ -209,18 +213,14 @@ def pack_fp8_rtn(
     """Quantise one weight to channel-wise FP8 E4M3 + fp32 ``weight_scale``."""
     rows, prefix = _as_rows(weight)
     n, k = rows.shape
-    packed: Optional[torch.Tensor] = None
-    scale: Optional[torch.Tensor] = None
+    packed: torch.Tensor | None = None
+    scale: torch.Tensor | None = None
     step = int(chunk_rows) if int(chunk_rows or 0) > 0 else n
     for start in range(0, n, step):
         end = min(start + step, n)
-        codes, chunk_scale = rtn_channelwise_fp8(
-            rows[start:end], round_scale_bf16=round_scale_bf16
-        )
+        codes, chunk_scale = rtn_channelwise_fp8(rows[start:end], round_scale_bf16=round_scale_bf16)
         if packed is None:
-            packed = torch.empty(
-                (n, k), dtype=torch.float8_e4m3fn, device=rows.device
-            )
+            packed = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=rows.device)
             scale = torch.empty((n, 1), dtype=torch.float32, device=rows.device)
         packed[start:end] = codes
         scale[start:end] = chunk_scale
@@ -236,8 +236,7 @@ def pack_int4_nibbles(codes: torch.Tensor) -> torch.Tensor:
     """Signed INT4 ``[..., N, K]`` -> nibble int8 ``[..., N, K/2]`` (even = high)."""
     if codes.dim() < 2 or codes.shape[-1] % 2 != 0:
         raise ValueError(
-            "slimquant INT4 nibble packing requires an even trailing dim, got "
-            f"{tuple(codes.shape)}"
+            f"slimquant INT4 nibble packing requires an even trailing dim, got {tuple(codes.shape)}"
         )
     unsigned = codes.to(torch.uint8)
     even = unsigned[..., ::2]
@@ -276,9 +275,7 @@ def pack_slimquant_rtn(
     if dtype == "fp8":
         if int(bits) != 8:
             raise ValueError(f"FP8 packing requires bits=8, got {bits}")
-        return pack_fp8_rtn(
-            weight, round_scale_bf16=round_scale_bf16, chunk_rows=chunk_rows
-        )
+        return pack_fp8_rtn(weight, round_scale_bf16=round_scale_bf16, chunk_rows=chunk_rows)
     if bits not in (4, 8):
         raise ValueError(f"slimquant RTN supports 4/8-bit weights, got {bits}")
     rows, prefix = _as_rows(weight)
@@ -287,8 +284,8 @@ def pack_slimquant_rtn(
     if bits == 4 and k % 2 != 0:
         raise ValueError(f"INT4 nibble packing requires an even K, got {k}")
 
-    packed: Optional[torch.Tensor] = None
-    scale: Optional[torch.Tensor] = None
+    packed: torch.Tensor | None = None
+    scale: torch.Tensor | None = None
     step = int(chunk_rows) if int(chunk_rows or 0) > 0 else n
     for start in range(0, n, step):
         end = min(start + step, n)
@@ -315,9 +312,7 @@ def pack_slimquant_rtn(
 
 
 @torch.no_grad()
-def dequant_slimquant(
-    weight: torch.Tensor, weight_scale: torch.Tensor, bits: int
-) -> torch.Tensor:
+def dequant_slimquant(weight: torch.Tensor, weight_scale: torch.Tensor, bits: int) -> torch.Tensor:
     """Debug/verification helper: reconstruct a BF16 weight from a slimquant pack."""
     scale = weight_scale.to(torch.float32)
     if bits == 8:
