@@ -1,9 +1,12 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Hadamard / orthogonal rotation helpers for QuaRot."""
 
 from __future__ import annotations
 
+import os
 from enum import Enum
-from typing import Optional
+from pathlib import Path
 
 import torch
 
@@ -35,7 +38,37 @@ def _random_orthogonal(size: int, dtype: torch.dtype, device: torch.device, seed
     return q.to(device=device, dtype=dtype)
 
 
-def random_hadamard_matrix(size: int, dtype: torch.dtype, device: torch.device, seed: int = 1234) -> torch.Tensor:
+def _modelslim_matrix(size, seed):
+    """Apply input signs and the transposed Hadamard factor in reference order."""
+    factor = torch.ones(1, 1)
+    if not _is_pow2(size):
+        directory = Path(os.environ.get("MODELSLIM_HADAMARD_DIR", ""))
+        if not os.environ.get("MODELSLIM_HADAMARD_DIR") or not directory.is_dir():
+            raise ValueError(f"size {size} requires MODELSLIM_HADAMARD_DIR or a power-of-two block_size")
+        for k in (200, 172, 160, 156, 140, 136, 108, 76, 60, 52, 40, 36, 28, 20, 12):
+            if size % k or not _is_pow2(size // k):
+                continue
+            path = next(directory.glob(f"had.{k}.*txt"), None)
+            if path is None:
+                continue
+            rows = path.read_text(encoding="ascii").strip().splitlines()
+            if len(rows) != k or any(len(row) != k or set(row) - {"+", "-"} for row in rows):
+                raise ValueError(f"invalid Hadamard data: {path}")
+            factor = torch.tensor([[1.0 if c == "+" else -1.0 for c in row] for row in rows])
+            if not torch.equal(factor @ factor.T, k * torch.eye(k)):
+                raise ValueError(f"non-orthogonal Hadamard data: {path}")
+            break
+        else:
+            raise ValueError(f"no ModelSlim Hadamard factor for size {size}")
+    walsh = _walsh_matrix(size // len(factor), torch.float32, torch.device("cpu"))
+    matrix = torch.kron(factor.T.contiguous(), walsh)
+    signs = torch.randint(2, (size, 1), generator=torch.Generator().manual_seed(seed))
+    return matrix.mul_(2 * signs - 1).div_(torch.tensor(size).sqrt())
+
+
+def random_hadamard_matrix(
+    size: int, dtype: torch.dtype, device: torch.device, seed: int = 1234
+) -> torch.Tensor:
     """Normalized Hadamard-like rotation.
 
     Power-of-two sizes use Walsh-Hadamard with random sign flips.
@@ -48,7 +81,7 @@ def random_hadamard_matrix(size: int, dtype: torch.dtype, device: torch.device, 
         generator = torch.Generator(device=device).manual_seed(seed)
         signs = torch.randint(0, 2, (size,), generator=generator, device=device) * 2 - 1
         rot = had * signs.to(had).unsqueeze(0)
-        rot = rot / (size ** 0.5)
+        rot = rot / (size**0.5)
         return rot.to(dtype=dtype)
     return _random_orthogonal(size, dtype, device, seed)
 
@@ -58,7 +91,7 @@ def random_hadamard_matrix_block(
     stride: int,
     eye_step: tuple = (-1,),
     dtype: torch.dtype = torch.float32,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
     seed: int = 1234,
 ) -> torch.Tensor:
     if stride <= 0 or in_channel <= 0 or in_channel % stride:
@@ -85,32 +118,47 @@ def create_rot(
     eye_step: tuple = (-1,),
     seed: int = 1234,
     dtype: torch.dtype = torch.float32,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
+    shift: int = 16,
+    modelslim: bool = False,
 ) -> torch.Tensor:
     if size <= 0 or (block_size != -1 and (not _is_pow2(block_size) or size % block_size)):
         raise ValueError("block_size must be -1 or a power of two dividing rotation size")
     # Build on CPU for deterministic QR / smaller peak VRAM; caller may .to(cuda).
     build = torch.device("cpu")
-    shift = 16
 
     if mode == QuaRotMode.HADAMARD:
         dim = size if block_size == -1 else block_size
-        rot = random_hadamard_matrix(dim, dtype, build, seed=seed)
+        rot = (
+            _modelslim_matrix(dim, seed).to(dtype)
+            if modelslim
+            else random_hadamard_matrix(dim, dtype, build, seed=seed)
+        )
         if block_size != -1:
             rot = torch.block_diag(*[rot] * (size // block_size))
         return rot.to(device) if device is not None else rot
 
     if mode == QuaRotMode.BLOCK_HADAMARD_SHIFTED:
-        bs = 32 if block_size == -1 else block_size
-        rot = random_hadamard_matrix_block(size, bs, eye_step, dtype, build, seed=seed)
-        identity = torch.eye(size, dtype=torch.float32)
-        p = torch.cat((identity[:, -shift:], identity[:, :-shift]), dim=1).to(rot.device)
+        bs = min(32, size & -size) if block_size == -1 else block_size
+        if modelslim:
+            bs = 32 if block_size == -1 else block_size
+            if size % bs:
+                raise ValueError("ModelSlim shifted block must divide rotation size")
+            block = _modelslim_matrix(bs, seed)
+            rot = torch.block_diag(*(torch.eye(bs) if i in eye_step else block for i in range(size // bs)))
+        else:
+            rot = random_hadamard_matrix_block(size, bs, eye_step, torch.float32, build, seed=seed)
+        # Right multiplication by the cyclic permutation just rolls columns.
+        if not isinstance(shift, int) or shift < 0:
+            raise ValueError("QuaRot shift must be a nonnegative integer")
+        shifted = rot.roll(shift % size, dims=1) @ rot
         if rot_step == 1:
-            rot = rot @ p @ rot
+            rot = shifted
         elif rot_step == 2:
-            rot = rot @ p @ rot @ p.T @ rot.T
+            rot = shifted.roll(-(shift % size), dims=1) @ rot.T
         elif rot_step == 3:
-            rot = rot @ p @ rot @ p.T @ rot.T @ p @ rot @ p.T @ rot.T
+            step2 = shifted.roll(-(shift % size), dims=1) @ rot.T
+            rot = (step2.roll(shift % size, dims=1) @ rot).roll(-(shift % size), dims=1) @ rot.T
         else:
             raise ValueError("rot_step must be 1, 2, or 3")
         rot = rot.to(dtype=dtype)
@@ -127,8 +175,8 @@ def rotate_weight(
     weight: torch.Tensor,
     rot: torch.Tensor,
     right_rotate: bool = True,
-    device: Optional[torch.device] = None,
-    block_size: Optional[int] = None,
+    device: torch.device | None = None,
+    block_size: int | None = None,
 ) -> torch.Tensor:
     """Return rotated weight (does not mutate).
 
@@ -150,6 +198,9 @@ def rotate_weight(
     if r.dim() != 2 or r.shape[0] != r.shape[1]:
         raise ValueError("rotation must be a square matrix")
     dim_size = w.shape[-1] if right_rotate else w.shape[-2]
+    if (block_size is None or block_size <= 0) and dim_size != r.shape[0]:
+        # Repeated per-head rotations need only a single head-sized matrix.
+        block_size = r.shape[0]
     if block_size is not None and block_size > 0:
         # Caller supplies the block layout from its rotation specification.
         if dim_size % block_size or r.shape[0] % block_size:
@@ -161,10 +212,6 @@ def rotate_weight(
             view = w.reshape(*w.shape[:-2], -1, block_size, w.shape[-1])
             out = torch.matmul(block.T, view).reshape_as(w)
         return out.to(dtype=dtype)
-    if dim_size != r.shape[0]:
-        if dim_size % r.shape[0] != 0:
-            raise ValueError(f"rotate dim {r.shape[0]} must divide weight dim {dim_size}")
-        r = torch.block_diag(*[r] * (dim_size // r.shape[0]))
     if right_rotate:
         out = torch.matmul(w, r)
     else:

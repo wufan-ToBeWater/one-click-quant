@@ -1,16 +1,22 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """QuaRot preprocess: fuse LN into Linear, then absorb Hadamard rotations into weights."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict
 
 import torch
 from loguru import logger
 from safetensors.torch import save_file
 
 from preprocess.io import WeightStore
-from preprocess.transforms.base import PreprocessContext, PreprocessTransform
+from preprocess.transforms.base import (
+    PreprocessContext,
+    PreprocessTransform,
+    module_layer_id,
+)
+from preprocess.transforms.compatibility import transform_config
 from preprocess.transforms.hadamard import (
     QuaRotMode,
     create_rot,
@@ -26,12 +32,21 @@ class QuaRotTransform(PreprocessTransform):
     def apply(self, weights: WeightStore, ctx: PreprocessContext) -> None:
         adapter = ctx.require_adapter()
         cfg = ctx.text_config
-        recipe = ctx.recipe.get("quarot", {})
-        block_size = int(recipe.get("block_size", 32))
-        seed = int(recipe.get("seed", 1234))
+        recipe = transform_config(ctx.recipe, self.name)
+        if recipe.get("online") and ctx.extras.get("finalize_online_quarot"):
+            from preprocess.online.quarot import validate_online_quarot
+
+            validate_online_quarot(adapter, cfg, recipe)
+            if recipe.get("max_layers") is not None or recipe.get("max_experts") is not None:
+                raise ValueError("online QuaRot needs a complete global rotation")
+            # Apply online input rotations after all offline scales, which do
+            # not generally commute with the Kronecker factors.
+            recipe = dict(recipe, online=False, down_proj_online_layers=[])
         fuse_ln = bool(recipe.get("fuse_ln", True))
         max_layers = recipe.get("max_layers")  # optional smoke limit
         max_experts = recipe.get("max_experts")
+        if recipe.get("online") or recipe.get("down_proj_online_layers"):
+            raise ValueError("online rotation requires online: true and a runtime-aware runner")
         if recipe.get("local_only", False):
             self.apply_local_pairs(weights, ctx)
             return
@@ -48,13 +63,17 @@ class QuaRotTransform(PreprocessTransform):
             if isinstance(ctx.device, torch.device) and ctx.device.type == "cuda"
             else torch.device("cpu")
         )
+        pairs, meta, rots = self.rotation_plan(adapter, cfg, recipe, num_layers, num_experts)
+        if ctx.extras.get("capture_rotation"):
+            required = {name for pair in pairs for mapping in pair for name in mapping}
+            missing = sorted(name for name in required if weights.weight_key(name) is None)
+            if missing or "rot" not in rots:
+                raise ValueError(f"incomplete global rotation, missing projections {missing}")
+            ctx.extras["global_rotation"] = rots["rot"].to(compute_device)
+        self.validate_ov(weights, ctx, meta)
         if fuse_ln:
             self._fuse_layernorms(weights, adapter, cfg, num_layers, ctx)
 
-        pairs, meta = adapter.build_rotate_pairs(
-            cfg, block_size=block_size, num_layers=num_layers, num_experts=num_experts or None
-        )
-        rots = self._build_rot_tensors(meta, seed=seed, cfg=cfg)
         # Pin rotation matrices on the compute device once (DeepSeek: ~7168² fp32).
         rots_compute = {k: v.to(compute_device) for k, v in rots.items()}
         logger.info(
@@ -71,15 +90,17 @@ class QuaRotTransform(PreprocessTransform):
                 if not ctx.owns_module(mod):
                     continue
                 n = self._apply_one(
-                    weights, mod, rots_compute[rot_key], right=True, device=compute_device,
+                    weights,
+                    mod,
+                    rots_compute[rot_key],
+                    right=True,
+                    device=compute_device,
                     block_size=self._block_size(meta, rot_key),
                 )
                 applied += int(n)
                 skipped += int(not n)
                 if applied and applied % 500 == 0:
-                    logger.info(
-                        "QuaRot rotate progress applied={} rank={}", applied, ctx.rank
-                    )
+                    logger.info("QuaRot rotate progress applied={} rank={}", applied, ctx.rank)
                     weights.maybe_spill()
                     if compute_device.type == "cuda":
                         torch.cuda.empty_cache()
@@ -87,24 +108,23 @@ class QuaRotTransform(PreprocessTransform):
                 if not ctx.owns_module(mod):
                     continue
                 n = self._apply_one(
-                    weights, mod, rots_compute[rot_key], right=False, device=compute_device,
+                    weights,
+                    mod,
+                    rots_compute[rot_key],
+                    right=False,
+                    device=compute_device,
                     block_size=self._block_size(meta, rot_key),
                 )
                 applied += int(n)
                 skipped += int(not n)
                 if applied and applied % 500 == 0:
-                    logger.info(
-                        "QuaRot rotate progress applied={} rank={}", applied, ctx.rank
-                    )
+                    logger.info("QuaRot rotate progress applied={} rank={}", applied, ctx.rank)
                     weights.maybe_spill()
                     if compute_device.type == "cuda":
                         torch.cuda.empty_cache()
 
-        # persist global rotation for reproducibility (rank 0 only)
-        out_opt = Path(ctx.extras.get("save_dir", "")) / "optional"
-        if ctx.extras.get("save_dir") and ctx.rank == 0 and "rot" in rots:
-            out_opt.mkdir(parents=True, exist_ok=True)
-            save_file({"global_rotation": rots["rot"].cpu()}, str(out_opt / "quarot.safetensors"))
+        if ctx.extras.get("save_dir") and ctx.rank == 0:
+            self.export_rotation(ctx.extras["save_dir"], recipe, rots)
 
         if compute_device.type == "cuda":
             del rots_compute
@@ -119,13 +139,81 @@ class QuaRotTransform(PreprocessTransform):
             compute_device,
         )
 
-    def _build_rot_tensors(self, meta: dict, seed: int, cfg: dict) -> Dict[str, torch.Tensor]:
+    @staticmethod
+    def validate_ov(weights, ctx, meta, layer=None):
+        """Reject a partial or mis-sized V/O pair before rotating either side."""
+        for pair in meta.get("ov_pairs", ()):
+            src, dst = pair["source"], pair["target"]
+            if layer is not None and module_layer_id(src) != layer:
+                continue
+            if not ctx.owns_module(src) and not ctx.owns_module(dst):
+                continue
+            a, b = weights.weight_key(src), weights.weight_key(dst)
+            if a is None or b is None or not ctx.owns_module(src) or not ctx.owns_module(dst):
+                raise ValueError(f"QuaRot requires both MLA projections: {src}, {dst}")
+            kv, out = weights.get(a), weights.get(b)
+            heads, k, v = pair["heads"], pair["key_dim"], pair["value_dim"]
+            if (
+                kv.ndim != 2
+                or out.ndim != 2
+                or kv.shape[0] != pair.get("source_heads", heads) * (k + v)
+                or out.shape[1] != heads * v
+            ):
+                raise ValueError(f"invalid QuaRot MLA head layout: {src}, {dst}")
+
+    @staticmethod
+    def export_rotation(save_dir, recipe, rots):
+        if recipe.get("export_extra_info", True) and "rot" in rots:
+            optional = Path(save_dir) / "optional"
+            optional.mkdir(parents=True, exist_ok=True)
+            save_file({"global_rotation": rots["rot"].cpu()}, str(optional / "quarot.safetensors"))
+
+    def rotation_plan(self, adapter, cfg, recipe, num_layers, num_experts):
+        """Build identical offline rotations for full-model and streamed execution."""
+        if recipe.get("online") or recipe.get("down_proj_online_layers"):
+            raise ValueError("Online QuaRot requires a runtime rotation hook and cannot be folded offline")
+        block_size = int(recipe.get("block_size", 32))
+        seed = int(recipe.get("seed", 1234))
+        pairs, meta = adapter.build_rotate_pairs(
+            cfg, block_size=block_size, num_layers=num_layers, num_experts=num_experts or None
+        )
+        for spec in meta.values():
+            if isinstance(spec, dict) and spec.get("mode") == "block_hadamard_shifted":
+                spec["rot_step"] = recipe.get("rot_step", 1)
+                spec["shift"] = recipe.get("shift", 16)
+        modelslim = recipe.get("modelslim", False)
+        rots = self._build_rot_tensors(meta, seed=seed, cfg=cfg, modelslim=modelslim)
+        if recipe.get("rotate_ov"):
+            # A single per-head [I_key, R_value] block is repeated across
+            # kv_b_proj rows. Attention weights commute with the V rotation.
+            ov = adapter.build_ov_pairs(cfg)
+            if not ov:
+                raise ValueError("rotate_ov requires adapter-declared value/output pairs")
+            meta["ov_pairs"] = ov
+            left, right = {}, {}
+            for pair in ov:
+                k, v = int(pair["key_dim"]), int(pair["value_dim"])
+                vk, kvk = f"rot_v_{v}", f"rot_kv_head_{k}_{v}"
+                if vk not in rots:
+                    rots[vk] = create_rot(
+                        QuaRotMode.HADAMARD, v, block_size=block_size, seed=seed, modelslim=modelslim
+                    )
+                if kvk not in rots:
+                    rots[kvk] = torch.block_diag(torch.eye(k), rots[vk])
+                left[pair["source"]] = kvk
+                right[pair["target"]] = vk
+            pairs = [*pairs, (left, right)]
+        return pairs, meta, rots
+
+    def _build_rot_tensors(
+        self, meta: dict, seed: int, cfg: dict, modelslim=False
+    ) -> dict[str, torch.Tensor]:
         mode_map = {
             "hadamard": QuaRotMode.HADAMARD,
             "block_hadamard_shifted": QuaRotMode.BLOCK_HADAMARD_SHIFTED,
             "orthogonal": QuaRotMode.ORTHOGONAL,
         }
-        rots: Dict[str, torch.Tensor] = {}
+        rots: dict[str, torch.Tensor] = {}
         for key, spec in meta.items():
             if key == "qk_rope":
                 continue
@@ -140,6 +228,9 @@ class QuaRotTransform(PreprocessTransform):
                 size=size,
                 block_size=int(spec.get("block_size", -1)),
                 seed=seed,
+                rot_step=spec.get("rot_step", 1),
+                modelslim=modelslim,
+                shift=spec.get("shift", 16),
                 dtype=torch.float32,
             )
 
@@ -159,7 +250,7 @@ class QuaRotTransform(PreprocessTransform):
 
     def apply_local_pairs(self, weights, ctx):
         """Offline rotations only between adapter-proven consecutive linears."""
-        cfg = ctx.recipe.get("quarot", {})
+        cfg = transform_config(ctx.recipe, self.name)
         pairs = ctx.require_adapter().build_linear_pairs(ctx.text_config)
         if not pairs:
             raise ValueError("local QuaRot requires adapter-proven consecutive linear pairs")
@@ -173,12 +264,22 @@ class QuaRotTransform(PreprocessTransform):
             if sk is None or dk is None:
                 raise ValueError(f"local QuaRot missing pair: {src} -> {dst}")
             a, b = weights.get(sk), weights.get(dk)
-            if (a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[1]
-                    or not a.is_floating_point() or not b.is_floating_point()):
+            if (
+                a.dim() != 2
+                or b.dim() != 2
+                or a.shape[0] != b.shape[1]
+                or not a.is_floating_point()
+                or not b.is_floating_point()
+            ):
                 raise ValueError(f"local QuaRot incompatible pair: {src} -> {dst}")
             block_size = int(cfg.get("block_size", 32))
-            rot = create_rot(QuaRotMode.HADAMARD, a.shape[0], block_size=block_size,
-                             seed=int(cfg.get("seed", 1234)))
+            rot = create_rot(
+                QuaRotMode.HADAMARD,
+                a.shape[0],
+                block_size=block_size,
+                seed=int(cfg.get("seed", 1234)),
+                modelslim=cfg.get("modelslim", False),
+            )
             self._apply_one(weights, src, rot, right=False, device=ctx.device, block_size=block_size)
             self._apply_one(weights, dst, rot, right=True, device=ctx.device, block_size=block_size)
             count += 2
@@ -203,25 +304,17 @@ class QuaRotTransform(PreprocessTransform):
                 "Dequantize MXFP4/INT packs before preprocess."
             )
         new_w = rotate_weight(w, rot, right_rotate=right, device=device, block_size=block_size)
-        # WeightStore.set() moves to CPU; drop GPU copy explicitly.
+        bias_key = f"{module}.bias"
+        if not right and weights.has(bias_key):
+            bias = weights.get(bias_key)
+            if not bias.is_floating_point() or bias.shape != w.shape[:-1]:
+                raise ValueError(f"QuaRot: incompatible bias {bias_key} for {key}")
+            # Treat the bias as one extra column, including stacked experts.
+            rotated = rotate_weight(
+                bias.unsqueeze(-1), rot, right_rotate=False, device=device, block_size=block_size
+            )
+            weights.set(bias_key, rotated.squeeze(-1).detach())
         weights.set(key, new_w.detach())
-        del new_w
-        # Left rotation mixes output channels: bias must be rotated the same way.
-        if not right:
-            bias_key = f"{module}.bias"
-            if weights.has(bias_key):
-                b = weights.get(bias_key)
-                if b.dtype in (torch.float16, torch.bfloat16, torch.float32) and b.dim() == 1:
-                    dest = device if device is not None else b.device
-                    r = rot.to(device=dest, dtype=torch.float32)
-                    bf = b.to(device=dest, dtype=torch.float32)
-                    if b.numel() == r.shape[0]:
-                        weights.set(bias_key, (r.T @ bf).to(dtype=b.dtype).detach())
-                    elif b.numel() % r.shape[0] == 0:
-                        r_full = torch.block_diag(*[r] * (b.numel() // r.shape[0]))
-                        weights.set(bias_key, (r_full.T @ bf).to(dtype=b.dtype).detach())
-                    else:
-                        logger.warning("QuaRot: skip bias rotate for {} (dim {})", bias_key, b.numel())
         return True
 
     def _fuse_layernorms(
@@ -231,8 +324,10 @@ class QuaRotTransform(PreprocessTransform):
         cfg: dict,
         num_layers: int,
         ctx: PreprocessContext,
+        ln_map=None,
     ) -> None:
-        ln_map = adapter.build_ln_fuse_map(cfg, num_layers)
+        if ln_map is None:
+            ln_map = adapter.build_ln_fuse_map(cfg, num_layers)
         gemma = adapter.norm_affine() == "gemma"
         fuse_fn = fuse_gemma_norm_into_linear if gemma else fuse_ln_into_linear
         compute_device = (
@@ -255,9 +350,7 @@ class QuaRotTransform(PreprocessTransform):
                 continue
             ln_w = weights.get(ln_key, device=compute_device)
             if ln_w.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                raise TypeError(
-                    f"QuaRot LN-fuse: expected float norm {ln_key}, got {ln_w.dtype}"
-                )
+                raise TypeError(f"QuaRot LN-fuse: expected float norm {ln_key}, got {ln_w.dtype}")
             fused_here = 0
             # Check every local consumer before changing any weight or gamma.
             local_linears = [lin for lin in linears if ctx.owns_module(lin)]
@@ -276,9 +369,7 @@ class QuaRotTransform(PreprocessTransform):
                     continue
                 w = weights.get(lin_key, device=compute_device)
                 if w.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                    raise TypeError(
-                        f"QuaRot LN-fuse: expected float linear {lin_key}, got {w.dtype}"
-                    )
+                    raise TypeError(f"QuaRot LN-fuse: expected float linear {lin_key}, got {w.dtype}")
                 weights.set(lin_key, fuse_fn(ln_w, w))
                 fused += 1
                 fused_here += 1

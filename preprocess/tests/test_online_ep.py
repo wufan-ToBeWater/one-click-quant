@@ -17,13 +17,16 @@ from preprocess.fused_RTN.writer import ShardWriter
 from preprocess.online.distributed import CoordinatedError, coordinated
 from preprocess.online.kimi import KimiLayerAdapter
 from preprocess.quantization import QuantSpec
+from preprocess.transforms.flex_awq_ssz import FlexAwqSszTransform
 from preprocess.transforms.search import search_scales
+from preprocess.transforms.subgraph import Subgraph
 
 
 def _worker(rank, init, output):
     torch.set_num_threads(1)
-    dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2,
-                            timeout=datetime.timedelta(seconds=25))
+    dist.init_process_group(
+        "gloo", init_method=init, rank=rank, world_size=2, timeout=datetime.timedelta(seconds=25)
+    )
     try:
         torch.manual_seed(72)
         experts = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(4)])
@@ -34,21 +37,43 @@ def _worker(rank, init, output):
         for e, expert in enumerate(experts):
             token, slot = torch.where(ids == e)
             expected.index_add_(0, token, expert(x[token]) * weights[token, slot, None])
-        moe = SimpleNamespace(experts=[e if rank * 2 <= i < (rank + 1) * 2 else None
-                                      for i, e in enumerate(experts)])
+        moe = SimpleNamespace(
+            experts=[e if rank * 2 <= i < (rank + 1) * 2 else None for i, e in enumerate(experts)]
+        )
         actual = KimiLayerAdapter._local_experts(moe, x, ids, weights)
         torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
 
         # Kimi reuses a single global statistic for selection and absorption.
         consumers = [(experts[rank].weight, QuantSpec(8))]
-        search = search_scales(x, consumers, distributed=True, statistic="abs_mean",
-                               keep_first_minimum=True, search_step=0.5)
+        search = search_scales(
+            x, consumers, distributed=True, statistic="abs_mean", keep_first_minimum=True, search_step=0.5
+        )
         results = [torch.empty_like(search.scales) for _ in range(2)]
         dist.all_gather(results, search.scales)
         torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+        # A shared norm requires exactly the same AWQ scale on both ranks,
+        # including when the input ranges or the selected local experts differ.
+        name = f"mlp.experts.{rank}.up_proj"
+        ctx = SimpleNamespace(
+            rank=rank,
+            world_size=2,
+            device=x.device,
+            adapter=None,
+            extras={"shared_ep": True},
+            act_stats={name: x * (rank + 1)},
+        )
+        graph = Subgraph("norm-linear", "norm", (name,))
+        cfg = {"use_calib_acts": True, "alpha": 1.0, "calib_missing": "skip"}
+        result = FlexAwqSszTransform()._search(ctx, cfg, name, experts[rank].weight, subgraph=graph)
+        torch.testing.assert_close(result.scales, x.abs().amax(0) * 2)
+        if rank == 0:
+            ctx.act_stats.clear()
+        assert FlexAwqSszTransform()._search(ctx, cfg, name, experts[rank].weight, subgraph=graph) is None
+        assert ctx.extras["quality_records"][-1]["source"] == "missing_calibration_on_ep_rank"
         try:
-            search_scales(x, consumers, distributed=True,
-                          result_act_max=x.abs().amax(0) if rank == 0 else None)
+            search_scales(
+                x, consumers, distributed=True, result_act_max=x.abs().amax(0) if rank == 0 else None
+            )
         except ValueError as exc:
             assert "statistics differ across ranks" in str(exc)
         else:
@@ -58,6 +83,7 @@ def _worker(rank, init, output):
             if rank == 0:
                 raise ValueError("injected before MoE")
             return KimiLayerAdapter._local_experts(moe, x, ids, weights)
+
         try:
             coordinated("outer-forward", broken_forward)
         except CoordinatedError as exc:

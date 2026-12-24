@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Optional activation stats for Flex Smooth / AWQ-SSZ (light calib).
 
 Default Flex transforms use a weight-side act proxy when ``use_calib_acts`` is
@@ -11,11 +13,10 @@ Collect real module inputs with ``python -m preprocess.collect_acts`` or use
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Dict, Optional
 import hashlib
 import json
 import pickle
+from pathlib import Path
 
 import torch
 from loguru import logger
@@ -32,8 +33,11 @@ class ActivationCache(dict):
 def checkpoint_fingerprint(directory):
     """Cheap provenance check: config, index, shard sizes and modification times."""
     root = Path(directory)
-    files = [root / "config.json", *sorted(root.glob("*.safetensors.index.json")),
-             *sorted(root.glob("*.safetensors"))]
+    files = [
+        root / "config.json",
+        *sorted(root.glob("*.safetensors.index.json")),
+        *sorted(root.glob("*.safetensors")),
+    ]
     identity = [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in files if p.is_file()]
     if not identity or not (root / "config.json").is_file():
         raise ValueError(f"cannot fingerprint checkpoint: {directory}")
@@ -42,6 +46,7 @@ def checkpoint_fingerprint(directory):
 
 class StagedActivationCache(dict):
     """Load one stage at a time: source.pt, quarot.pt, quarot+flex_awq_ssz.pt."""
+
     def __init__(self, directory):
         super().__init__()
         self.directory = Path(directory)
@@ -60,7 +65,7 @@ class StagedActivationCache(dict):
         return self.caches[path]
 
 
-def load_act_stats(path: Optional[str | Path]) -> Dict[str, torch.Tensor]:
+def load_act_stats(path: str | Path | None) -> dict[str, torch.Tensor]:
     if not path:
         return {}
     p = Path(path)
@@ -104,10 +109,16 @@ def has_activation_samples(cache) -> bool:
         return True
     reduced = getattr(cache, "reduced_modules", set())
     return any(
-        name not in reduced and isinstance(value, torch.Tensor)
-        and value.ndim >= 2 and value.numel() > 0
+        name not in reduced and isinstance(value, torch.Tensor) and value.ndim >= 2 and value.numel() > 0
         for name, value in (cache or {}).items()
     )
+
+
+def _uses_samples(recipe, key):
+    # Import lazily: the Flex transforms import select_activations from here.
+    from preprocess.transforms.compatibility import transform_config
+
+    return transform_config(recipe, key).get("use_calib_acts", False)
 
 
 def require_calibration_source(recipe, transforms, *, has_source: bool, source_options: str) -> None:
@@ -115,7 +126,7 @@ def require_calibration_source(recipe, transforms, *, has_source: bool, source_o
     required = []
     for name in transforms:
         key = "flex_smooth_quant" if name == "flex_smooth" else name
-        if (recipe.get(key) or {}).get("use_calib_acts") and key not in required:
+        if _uses_samples(recipe, key) and key not in required:
             required.append(key)
     if required and not has_source:
         raise ValueError(
@@ -130,7 +141,7 @@ def real_calibration_transforms(recipe, transforms):
     names = []
     for name in transforms:
         key = "flex_smooth_quant" if name == "flex_smooth" else name
-        if (recipe.get(key) or {}).get("use_calib_acts") and key not in names:
+        if _uses_samples(recipe, key) and key not in names:
             names.append(key)
     return names
 
@@ -194,7 +205,7 @@ def validate_act_stats_source(path, recipe, transforms) -> None:
     stages = []
     for name in transforms:
         key = "flex_smooth_quant" if name == "flex_smooth" else name
-        if (recipe.get(key) or {}).get("use_calib_acts"):
+        if _uses_samples(recipe, key):
             stages.append("+".join(prior) or "source")
         prior.append(name)
     if root.is_dir():
@@ -231,7 +242,9 @@ def validate_act_stats_source(path, recipe, transforms) -> None:
                     raise TypeError("invalid activation cache samples/metadata")
                 if metadata.get("kind") != "input_samples":
                     raise ValueError("cache must contain input samples")
-                if root.is_dir() and metadata.get("transforms", []) != ([] if file.stem == "source" else file.stem.split("+")):
+                if root.is_dir() and metadata.get("transforms", []) != (
+                    [] if file.stem == "source" else file.stem.split("+")
+                ):
                     raise ValueError("activation cache stage metadata does not match its filename")
             else:
                 metadata, samples = {}, payload
@@ -247,7 +260,15 @@ def validate_act_stats_source(path, recipe, transforms) -> None:
                 if not isinstance(value, torch.Tensor):
                     raise TypeError("activation cache values must be tensors")
                 has_samples |= value.ndim >= 2 and value.numel() > 0
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError, EOFError, pickle.UnpicklingError) as exc:
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            EOFError,
+            pickle.UnpicklingError,
+        ) as exc:
             raise ValueError(f"invalid activation cache {file}: {exc}") from exc
     if stages and not has_samples:
         raise ValueError(f"activation cache has no real input samples: {root}")
@@ -274,6 +295,7 @@ def select_activations(ctx, names, cfg, proxy, *, expert=None, num_experts=None)
         specs = ctx.extras.get("quant_specs")
         if specs is not None and (transforms or metadata.get("quant_specs_hash")):
             from preprocess.quantization import specs_digest
+
             digest = ctx.extras.get("quant_specs_hash")
             if digest is None:
                 digest = ctx.extras["quant_specs_hash"] = specs_digest(specs)
@@ -289,7 +311,9 @@ def select_activations(ctx, names, cfg, proxy, *, expert=None, num_experts=None)
             if expected != fingerprint:
                 raise ValueError("activation cache belongs to a different checkpoint revision")
     elif transforms:
-        raise ValueError("unversioned activation cache cannot be reused after transforms; collect a staged cache")
+        raise ValueError(
+            "unversioned activation cache cannot be reused after transforms; collect a staged cache"
+        )
     for name in names:
         if name in getattr(cache, "reduced_modules", set()):
             raise ValueError(f"{name}: reduced channel statistics are not input samples")
