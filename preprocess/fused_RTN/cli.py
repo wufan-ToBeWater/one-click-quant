@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """CLI for ``python -m preprocess.fused_RTN``.
 
 Fused preprocess -> RTN -> slimquant_w4a8 pack in one streaming pass:
@@ -17,7 +19,6 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from typing import List
 
 from preprocess.fused_RTN.quant_loop import run_fused
 
@@ -158,6 +159,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip QuaRot even when the recipe lists it (debug / GPTQ-free checks)",
     )
+    p.add_argument("--expert-chunk-size", type=int, default=0,
+                   help="Fused Qwen routed experts per chunk for Direct or up-down AWQ (0 disables)")
     p.add_argument(
         "--layer-budget-gb",
         type=float,
@@ -207,12 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stdout,
+        stream=sys.stderr if args.dry_run else sys.stdout,
         force=True,
     )
     if args.max_layers and not args.dry_run:

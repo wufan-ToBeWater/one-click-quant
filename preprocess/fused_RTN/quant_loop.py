@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Fused preprocess -> RTN -> slimquant pack loop.
 
 Two parallel layouts are supported (chosen by the checkpoint adapter):
@@ -30,10 +32,12 @@ import gc
 import json
 import logging
 import os
-from dataclasses import dataclass
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any
 
 import torch
 
@@ -43,9 +47,8 @@ from preprocess.calib import (
     real_calibration_transforms,
     require_real_calibration_coverage,
 )
-from preprocess.fused_RTN import finalize, layer_io, resume, rtn
+from preprocess.fused_RTN import expert_chunks, finalize, layer_io, resume, rtn, targets
 from preprocess.fused_RTN import recipe as recipe_mod
-from preprocess.fused_RTN import targets
 from preprocess.fused_RTN import verify as verify_mod
 from preprocess.fused_RTN.context import make_fused_ctx
 from preprocess.fused_RTN.ep_sync import gather_objects, sync_ep_outcome
@@ -81,7 +84,7 @@ class Runtime:
     rank: int = 0
     world_size: int = 1
     local_rank: int = 0
-    device: torch.device = torch.device("cpu")
+    device: torch.device = field(default_factory=lambda: torch.device("cpu"))
 
 
 # ---------------------------------------------------------------------------
@@ -97,8 +100,9 @@ def init_runtime(ns: SimpleNamespace) -> Runtime:
     backend = getattr(ns, "backend", None) or ("nccl" if use_cuda else "gloo")
 
     if _dist_env_present() and int(os.environ.get("WORLD_SIZE", "1")) > 1:
-        import torch.distributed as dist
         from datetime import timedelta
+
+        import torch.distributed as dist
 
         os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "7200")
         os.environ.setdefault("TORCH_NCCL_ENABLE_MONITORING", "0")
@@ -138,7 +142,7 @@ def _dist_utils_shim():
     return dist_utils
 
 
-def expert_range_for(num_experts: int, world_size: int, rank: int) -> Optional[Tuple[int, int]]:
+def expert_range_for(num_experts: int, world_size: int, rank: int) -> tuple[int, int] | None:
     if world_size <= 1:
         return None
     if num_experts <= 0:
@@ -171,7 +175,7 @@ def resolve_layout(
     return "expert"
 
 
-def owned_layers(layer_indices: Sequence[int], world_size: int, rank: int) -> Set[int]:
+def owned_layers(layer_indices: Sequence[int], world_size: int, rank: int) -> set[int]:
     return {i for i in layer_indices if i % world_size == rank}
 
 
@@ -193,11 +197,11 @@ def emit_bucket(
     *,
     store: DeviceWeightStore,
     plan: targets.QuantPlan,
-    bits_map: Dict[str, int],
+    bits_map: dict[str, int],
     writer: ShardWriter,
     write_shared: bool = True,
     round_scale_bf16: bool = True,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Pack planned modules with their configured RTN/SSZ method.
 
     ``write_shared=False`` (EP peers) keeps only routed-expert tensors: every
@@ -265,13 +269,13 @@ def write_globals(
     ns: SimpleNamespace,
     loader: layer_io.LayerLoader,
     adapter: Any,
-    recipe: Dict[str, Any],
-    text_config: Dict[str, Any],
-    session: Optional[LayerQuaRotSession],
+    recipe: dict[str, Any],
+    text_config: dict[str, Any],
+    session: LayerQuaRotSession | None,
     flex_names: Sequence[str],
     plan: targets.QuantPlan,
     naming: LayerNaming,
-    bits_map: Dict[str, int],
+    bits_map: dict[str, int],
     writer: ShardWriter,
     runtime: Runtime,
     global_keys: Sequence[str],
@@ -282,6 +286,7 @@ def write_globals(
     if not keys:
         logger.warning("no non-layer tensors found; nothing to write before layers")
         return 0
+    started = time.perf_counter()
     tensors = loader.materialize(keys)
     missing = [k for k in keys if k not in tensors]
     if missing:
@@ -289,6 +294,7 @@ def write_globals(
     loader.release(keys)
     loader.clear()
 
+    loaded = time.perf_counter()
     store = DeviceWeightStore(tensors, runtime.device)
     del tensors
     logger.info(
@@ -320,6 +326,7 @@ def write_globals(
     if flex_names and _flex_on_globals(recipe):
         apply_layer_flex(store, ctx, recipe, transform_names=list(flex_names))
 
+    transformed = time.perf_counter()
     quantized, verbatim = emit_bucket(
         store=store,
         plan=plan,
@@ -330,18 +337,31 @@ def write_globals(
     )
     writer.flush()
     logger.info("globals: quantized=%s verbatim=%s", quantized, verbatim)
+    _log_group_time(runtime, "globals", started, loaded, transformed)
     del store, ctx
     gc.collect()
     _release_device_cache(runtime)
-    return quantized + verbatim
+    return quantized
 
 
-def _flex_on_globals(recipe: Dict[str, Any]) -> bool:
+def _log_group_time(runtime, group, started, loaded, transformed):
+    # Host wall times, without introducing extra device synchronization.
+    logger.info(
+        "group_time rank=%s group=%s load_s=%.3f transform_s=%.3f pack_write_s=%.3f",
+        runtime.rank,
+        group,
+        loaded - started,
+        transformed - loaded,
+        time.perf_counter() - transformed,
+    )
+
+
+def _flex_on_globals(recipe: dict[str, Any]) -> bool:
     fused = recipe.get("fused") if isinstance(recipe.get("fused"), dict) else {}
     return bool(fused.get("flex_on_globals", False))
 
 
-def _recipe_weight_methods(recipe: Dict[str, Any]) -> Dict[int, str]:
+def _recipe_weight_methods(recipe: dict[str, Any]) -> dict[int, str]:
     """Resolve the final weight quantizer by bit width.
 
     The compact ``weight_quantization`` form is deliberately optional so old
@@ -366,12 +386,12 @@ def _recipe_weight_methods(recipe: Dict[str, Any]) -> Dict[int, str]:
     if isinstance(cfg, str):
         return {4: cfg.lower(), 8: cfg.lower()}
     if not isinstance(cfg, dict):
-        raise ValueError("recipe.weight_quantization must be a mapping or string")
+        raise TypeError("recipe.weight_quantization must be a mapping or string")
     raw = cfg.get("methods", cfg)
     if isinstance(raw, str):
         return {4: raw.lower(), 8: raw.lower()}
     if not isinstance(raw, dict):
-        raise ValueError("recipe.weight_quantization.methods must be a mapping")
+        raise TypeError("recipe.weight_quantization.methods must be a mapping")
     out = {}
     for bits, method in raw.items():
         if str(bits) not in ("4", "8"):
@@ -380,7 +400,7 @@ def _recipe_weight_methods(recipe: Dict[str, Any]) -> Dict[int, str]:
     return out
 
 
-def _recipe_ssz_step(recipe: Dict[str, Any]) -> int:
+def _recipe_ssz_step(recipe: dict[str, Any]) -> int:
     cfg = recipe.get("weight_quantization")
     if isinstance(cfg, dict) and cfg.get("ssz_step") is not None:
         return int(cfg["ssz_step"])
@@ -390,6 +410,24 @@ def _recipe_ssz_step(recipe: Dict[str, Any]) -> int:
 # ---------------------------------------------------------------------------
 # per-layer
 # ---------------------------------------------------------------------------
+def layer_context(ns, runtime, text_config, recipe, adapter, expert_range, block_idx, naming):
+    return make_fused_ctx(
+        model_dir=ns.model,
+        config={"text_config": text_config, **text_config},
+        recipe=recipe,
+        device=runtime.device,
+        pp_adapter=adapter,
+        rank=runtime.rank,
+        world_size=runtime.world_size,
+        expert_range=expert_range or (0, int(text_config.get("num_experts") or 0)),
+        active_layer=block_idx,
+        layer_ids={block_idx},
+        naming=naming,
+        owned_layers={block_idx},
+        act_stats=getattr(ns, "_act_stats", None),
+    )
+
+
 def run_layer(
     *,
     ns: SimpleNamespace,
@@ -397,21 +435,21 @@ def run_layer(
     loader: layer_io.LayerLoader,
     adapter: Any,
     naming: LayerNaming,
-    recipe: Dict[str, Any],
-    text_config: Dict[str, Any],
-    session: Optional[LayerQuaRotSession],
+    recipe: dict[str, Any],
+    text_config: dict[str, Any],
+    session: LayerQuaRotSession | None,
     flex_names: Sequence[str],
     plan: targets.QuantPlan,
-    bits_map: Dict[str, int],
+    bits_map: dict[str, int],
     writer: ShardWriter,
     block_idx: int,
-    expert_range: Optional[Tuple[int, int]],
+    expert_range: tuple[int, int] | None,
     round_scale_bf16: bool,
-    size_cache: Optional[Dict[str, int]] = None,
+    size_cache: dict[str, int] | None = None,
     layer_budget_bytes: int = 0,
     write_shared: bool = True,
-    model_policy: Optional[FusedModelPolicy] = None,
-) -> Tuple[int, int]:
+    model_policy: FusedModelPolicy | None = None,
+) -> tuple[int, int]:
     """Pack one decoder block, streaming it in size-bounded groups when needed.
 
     Transform dependencies stay together. A model policy may identify untouched
@@ -426,9 +464,31 @@ def run_layer(
     if not owned:
         return 0, 0
 
+    streamed = 0
+    if getattr(ns, "expert_chunk_size", 0):
+        if expert_range is not None or not write_shared or session is not None:
+            raise ValueError("expert chunks require layer ownership without rotation")
+        ctx = layer_context(ns, runtime, text_config, recipe, adapter, expert_range, block_idx, naming)
+        _configure_search_context(ctx, ns, False)
+        expert_chunks.pack_pair(
+            loader,
+            prefix,
+            ctx,
+            ns._quant_specs,
+            plan,
+            writer,
+            ns.expert_chunk_size,
+            layer_budget_bytes,
+            flex_names,
+        )
+        owned = [key for key in owned if key not in expert_chunks.pair(prefix)]
+        streamed = 2
+        if not owned:
+            return streamed, 0
+
     sizes = layer_io.tensor_sizes(str(ns.model), loader.weight_map, owned, cache=size_cache)
     groups = layer_io.plan_groups(owned, sizes, budget_bytes=int(layer_budget_bytes))
-    passive_keys: Set[str] = set()
+    passive_keys: set[str] = set()
     if len(groups) > 1:
         if session is None and flex_names:
             policy = model_policy if model_policy is not None else FusedModelPolicy()
@@ -464,7 +524,7 @@ def run_layer(
             len(groups),
         )
 
-    def _run_group(group: Sequence[str]) -> Tuple[int, int]:
+    def _run_group(group: Sequence[str]) -> tuple[int, int]:
         return _run_layer_group(
             ns=ns,
             runtime=runtime,
@@ -485,7 +545,7 @@ def run_layer(
             write_shared=write_shared,
         )
 
-    total_q = total_w = 0
+    total_q, total_w = streamed, 0
     for group in groups:
         q, w = _run_group(group)
         total_q += q
@@ -500,20 +560,21 @@ def _run_layer_group(
     loader: layer_io.LayerLoader,
     adapter: Any,
     naming: LayerNaming,
-    recipe: Dict[str, Any],
-    text_config: Dict[str, Any],
-    session: Optional[LayerQuaRotSession],
+    recipe: dict[str, Any],
+    text_config: dict[str, Any],
+    session: LayerQuaRotSession | None,
     flex_names: Sequence[str],
     plan: targets.QuantPlan,
-    bits_map: Dict[str, int],
+    bits_map: dict[str, int],
     writer: ShardWriter,
     block_idx: int,
-    expert_range: Optional[Tuple[int, int]],
+    expert_range: tuple[int, int] | None,
     round_scale_bf16: bool,
-    group: List[str],
+    group: list[str],
     write_shared: bool = True,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     owned = list(group)
+    started = time.perf_counter()
     tensors = loader.materialize(owned)
     loader.release(owned)
     loader.clear()
@@ -528,30 +589,18 @@ def _run_layer_group(
         len(tensors),
         materialized_bytes / 1024**3,
     )
+    loaded = time.perf_counter()
     store = DeviceWeightStore(tensors, runtime.device)
     del tensors
 
-    ctx = make_fused_ctx(
-        model_dir=ns.model,
-        config={"text_config": text_config, **text_config},
-        recipe=recipe,
-        device=runtime.device,
-        pp_adapter=adapter,
-        rank=runtime.rank,
-        world_size=runtime.world_size,
-        expert_range=expert_range or (0, int(text_config.get("num_experts") or 0)),
-        active_layer=block_idx,
-        layer_ids={block_idx},
-        naming=naming,
-        owned_layers={block_idx},
-        act_stats=getattr(ns, "_act_stats", None),
-    )
+    ctx = layer_context(ns, runtime, text_config, recipe, adapter, expert_range, block_idx, naming)
     if session is not None:
         session.apply_layer(store, ctx, block_idx)
     _configure_search_context(ctx, ns, session is not None)
     if flex_names:
         apply_layer_flex(store, ctx, recipe, transform_names=list(flex_names))
 
+    transformed = time.perf_counter()
     resident_gib = store.total_bytes() / 1024**3
     quantized, written = emit_bucket(
         store=store,
@@ -569,6 +618,7 @@ def _run_layer_group(
         resident_gib,
         runtime.rank,
     )
+    _log_group_time(runtime, block_idx, started, loaded, transformed)
     del store, ctx
     gc.collect()
     _release_device_cache(runtime)
@@ -604,6 +654,10 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
 
     automatic_calibration = online.configure(ns, recipe)
     transform_names = recipe_mod.validate_recipe(recipe)
+    if "quarot" in transform_names:
+        rotation = recipe.get("quarot") or {}
+        if rotation.get("online") or rotation.get("down_proj_online_layers"):
+            raise ValueError("fused_RTN needs offline QuaRot; online rotation requires a runtime hook")
     track_real_acts = bool(real_calibration_transforms(recipe, transform_names))
     if not ns.dry_run:
         from preprocess.calib import require_calibration_source
@@ -670,7 +724,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         refs,
         mq_adapter=ckpt_adapter,
         user_ignore=ns.ignore,
-        force_int8=ns.force_int8,
+        force_int8=[*model_policy.recipe_force_int8, *(ns.force_int8 or [])],
         default_bits=int(ns.bits),
         activation_bits=int(ns.activation_bits),
         reconcile_ignore=bool(ns.reconcile_ignore),
@@ -699,7 +753,11 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         pack_format=pack_format,
         weight_dtype=plan.weight_dtype,
     )
-    bits_buckets: Dict[Optional[int], Dict[str, int]] = plan.bucketize(naming)
+    if getattr(ns, "expert_chunk_size", 0):
+        if not model_policy.supports_fused_expert_chunks:
+            raise ValueError("checkpoint policy does not allow fused expert chunks")
+        expert_chunks.validate(ns, recipe, transform_names, naming, plan_specs(plan, False))
+    bits_buckets: dict[int | None, dict[str, int]] = plan.bucketize(naming)
     round_scale_bf16 = bool(
         getattr(ns, "round_scale_bf16", None)
         if getattr(ns, "round_scale_bf16", None) is not None
@@ -755,7 +813,11 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         )
         return
 
-    from preprocess.calib import has_activation_samples, load_act_stats, require_calibration_source
+    from preprocess.calib import (
+        has_activation_samples,
+        load_act_stats,
+        require_calibration_source,
+    )
 
     ns._act_stats = load_act_stats(getattr(ns, "act_stats", None))
     require_calibration_source(
@@ -855,7 +917,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
             torch.distributed.destroy_process_group()
         return
 
-    expert_range: Optional[Tuple[int, int]] = None
+    expert_range: tuple[int, int] | None = None
     if layout == "expert":
         expert_range = expert_range_for(num_experts, runtime.world_size, runtime.rank)
         logger.info(
@@ -876,7 +938,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
 
     flex_names = recipe_mod.flex_transform_names(recipe)
     want_quarot = "quarot" in transform_names
-    session: Optional[LayerQuaRotSession] = None
+    session: LayerQuaRotSession | None = None
     if want_quarot:
         session = LayerQuaRotSession(
             pp_adapter=pp_adapter,
@@ -921,9 +983,9 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         my_layers = layer_indices
 
     layer_shared_writes = layout == "layer" or runtime.rank == 0
-    size_cache: Dict[str, int] = {}
+    size_cache: dict[str, int] = {}
     layer_budget_bytes = int(float(getattr(ns, "layer_budget_gb", 24.0)) * 1024**3)
-    phase_err: Optional[Exception] = None
+    phase_err: Exception | None = None
     progress = None
     if resumable:
         progress = resume.restore_rank_progress(
@@ -1011,7 +1073,9 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
                 if automatic_calibration:
                     coordinated(
                         "commit-calibration-layer",
-                        lambda: progress.commit(block_idx, calibration=calibration.state_dict()),
+                        lambda block_idx=block_idx: progress.commit(
+                            block_idx, calibration=calibration.state_dict()
+                        ),
                     )
                 elif track_real_acts:
                     current = calibration_coverage(ns._quality_records, recipe, transform_names)
@@ -1025,7 +1089,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
             local_quantized,
             pack_out,
         )
-    except Exception as e:  # noqa: BLE001 - EP-synced below
+    except Exception as e:
         logger.exception("rank %s: pack phase failed", runtime.rank)
         phase_err = e
     finally:
@@ -1053,7 +1117,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
             local_coverage = calibration_coverage(ns._quality_records, recipe, transform_names)
         all_coverage = gather_objects(local_coverage, dist_utils)
         require_real_calibration_coverage(merge_calibration_coverage(*all_coverage))
-    layer_bits: Dict[str, int] = {}
+    layer_bits: dict[str, int] = {}
     for part in gathered_bits:
         for mod, bits in (part or {}).items():
             prev = layer_bits.get(mod)
@@ -1086,6 +1150,8 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
             # side files first: a verbatim copy must never clobber the pack's
             # own config.json (which carries the quantization metadata).
             finalize.copy_aux_artifacts(model_dir=model_dir, save_dir=ns.save_dir, mq_adapter=ckpt_adapter)
+            if session is not None:
+                session.export_rotation(ns.save_dir)
             finalize.write_config(
                 model_dir=model_dir,
                 save_dir=ns.save_dir,
@@ -1113,6 +1179,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
                     "layers": max_layers,
                     "parallel_layout": layout,
                     "expert_split": expert_range is not None,
+                    "expert_chunk_size": getattr(ns, "expert_chunk_size", 0),
                     "round_scale_bf16": round_scale_bf16,
                     "source_config_identity": finalize.core_config_identity(raw_cfg),
                     "weight_methods": dict(plan.weight_methods),
@@ -1161,7 +1228,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
             if resumable:
                 resume.finish(root, runtime.world_size)
             logger.info("fused_RTN packed OK -> %s", ns.save_dir)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.exception("rank %s: finalize phase failed", runtime.rank)
         phase_err = e
     sync_ep_outcome(phase_err, dist_utils)
@@ -1173,7 +1240,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         dist.destroy_process_group()
 
 
-def _assert_complete(plan: targets.QuantPlan, layer_bits: Dict[str, int]) -> None:
+def _assert_complete(plan: targets.QuantPlan, layer_bits: dict[str, int]) -> None:
     """Every planned module must have been packed exactly once (EP-complete)."""
     planned = set(plan.bits)
     actual = set(layer_bits)

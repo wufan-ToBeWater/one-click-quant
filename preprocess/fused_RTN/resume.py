@@ -80,6 +80,7 @@ def signature(ns, recipe, plan, weight_map, world_size, layout, round_scale_bf16
             "dtype", "bits", "activation_bits", "pack_format", "weight_dtype",
             "max_layers", "layer_budget_gb", "max_shard_size_mb", "verify",
         )},
+        **({"expert_chunk_size": ns.expert_chunk_size} if getattr(ns, "expert_chunk_size", 0) else {}),
         **({"online_calibration": ns._calibration_identity} if getattr(ns, "_calibration_identity", None) else {}),
     }
 

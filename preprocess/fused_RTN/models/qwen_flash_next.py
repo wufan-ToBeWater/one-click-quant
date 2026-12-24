@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Qwen Flash-Next / Qwen4 checkpoint layout, quantization rules and scheduling.
 
 All family-specific module names, PLE/MTP options, artifact handling and
@@ -11,7 +13,8 @@ import logging
 import os
 import re
 import shutil
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 import torch
 
@@ -36,7 +39,7 @@ QWEN38_MODEL_TYPES = {
 #: ``config.json`` is deliberately absent: it is rewritten by
 #: :func:`fused_RTN.finalize.write_config` with ``compression_config`` and must
 #: never be overwritten by the verbatim source copy.
-_QWEN38_AUX_NAMES: Tuple[str, ...] = (
+_QWEN38_AUX_NAMES: tuple[str, ...] = (
     "configuration.json",
     "generation_config.json",
     "tokenizer.json",
@@ -56,9 +59,9 @@ _QWEN38_AUX_NAMES: Tuple[str, ...] = (
     "LICENSE.txt",
     "THIRD_PARTY_NOTICES.md",
 )
-_QWEN38_AUX_SUFFIXES: Tuple[str, ...] = (".py", ".jinja", ".json", ".md", ".txt")
+_QWEN38_AUX_SUFFIXES: tuple[str, ...] = (".py", ".jinja", ".json", ".md", ".txt")
 #: Tokenizer / processor directories that must be copied recursively.
-_QWEN38_AUX_DIRS: Tuple[str, ...] = (
+_QWEN38_AUX_DIRS: tuple[str, ...] = (
     "tokenizer-compat",
 )
 
@@ -85,6 +88,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
     name = "qwen3_8_flash_next_checkpoint"
 
     # fused_RTN hooks -----------------------------------------------------
+    supported_recipe_options = FusedModelPolicy.supported_recipe_options | {"main_w4_mtp_w8"}
     load_only_required_tensors = True
     ep_layout = "layer"
     quant_config_section = "compression_config"
@@ -93,6 +97,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
     #: (no ``use_cache`` / ``ep_size`` / ``n_routed_experts`` rewriting).
     normalize_config_fields = False
     supports_expert_sharding = False
+    supports_fused_expert_chunks = True
     additional_quantizable_leaf_patterns = (re.compile(r"^shard_\d+$"),)
 
     _ROUTED_EXPERT_RE = re.compile(
@@ -104,7 +109,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         r"^(?P<head>.+\.mlp\.experts)\.(?:gate_up_proj|down_proj)$"
     )
 
-    def __init__(self, config: Any, *, model_dir: Optional[str] = None):
+    def __init__(self, config: Any, *, model_dir: str | None = None):
         self.config = config
         text_config = getattr(config, "text_config", None)
         if text_config is None and isinstance(config, dict):
@@ -121,12 +126,10 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         # Qwen4-MoE (e.g. 35B-A3B): always quantize PLE key/value + MTP fc/o_proj.
         # Flash-Next (qwen4_exp) keeps the Mixed-w4a8 BF16 defaults below.
         self.include_ple_mtp = self._config_is_qwen4_moe(config)
-        self.additional_quantizable_leaves: Set[str] = (
+        self.additional_quantizable_leaves: set[str] = (
             {"key_proj", "value_proj", "fc_embedding", "fc_hidden"}
             if self.include_ple_mtp else set()
         )
-
-    supported_recipe_options = FusedModelPolicy.supported_recipe_options
 
     @staticmethod
     def _config_is_qwen4_moe(config: Any) -> bool:
@@ -141,7 +144,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         return model_type in QWEN38_MODEL_TYPES or text_type in QWEN38_MODEL_TYPES
 
     def configure_fused_recipe(
-        self, recipe: Dict[str, Any], *, bits: int, activation_bits: int,
+        self, recipe: dict[str, Any], *, bits: int, activation_bits: int,
         pack_format: str, weight_dtype: str,
     ) -> None:
         # Deprecated: Qwen4-MoE always includes PLE/MTP; Flash-Next never does.
@@ -161,10 +164,22 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
             pack_format=pack_format, weight_dtype=weight_dtype,
         )
 
-    def manifest_metadata(self) -> Dict[str, Any]:
+        split = (recipe.get("fused") or {}).get("main_w4_mtp_w8", False)
+        if not isinstance(split, bool):
+            raise TypeError("fused.main_w4_mtp_w8 must be a boolean")
+        self.recipe_force_int8 = ()
+        if split:
+            if not self.include_ple_mtp or (bits, activation_bits, pack_format, weight_dtype) != (
+                4, 8, "slimquant", "int8"
+            ):
+                raise ValueError("main_w4_mtp_w8 requires Qwen4-MoE SlimQuant W4A8")
+            modules = QWEN38_W8_MODULES + QWEN4_PLE_MTP_MODULES + MTP_EXPERTS + QWEN38_NGRAM_MODULES
+            self.recipe_force_int8 = tuple("re:" + _expand(g).pattern for g in modules)
+
+    def manifest_metadata(self) -> dict[str, Any]:
         return {"include_ple_mtp": self.include_ple_mtp}
 
-    def _ple_mtp_extra_for_plan(self, plan: Any) -> Tuple[str, ...]:
+    def _ple_mtp_extra_for_plan(self, plan: Any) -> tuple[str, ...]:
         """Advertise PLE/MTP globs only when the plan actually quantizes them.
 
         MoE-Quant SlimQuant packing may call ``build_compression_config`` on a
@@ -180,9 +195,9 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         )
 
     def split_preprocess_keys(
-        self, keys: Sequence[str], recipe: Dict[str, Any],
+        self, keys: Sequence[str], recipe: dict[str, Any],
         transform_names: Sequence[str], *, preprocess_adapter_name: str,
-    ) -> Tuple[List[str], List[str]]:
+    ) -> tuple[list[str], list[str]]:
         """Keep Flex dependencies together and detach untouched PLE ngram tables."""
         from preprocess.transforms.absorb import match_include, module_name_from_weight
 
@@ -211,7 +226,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         return self._num_layers
 
     @property
-    def mtp_prefixes(self) -> List[str]:
+    def mtp_prefixes(self) -> list[str]:
         return [f"{self._text_prefix}layers.{i}." for i in range(self._mtp_layers)]
 
     def get_layer_prefix(self, block_idx: int) -> str:
@@ -220,7 +235,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
     def embedding_weight_key(self) -> str:
         return f"{self._prefix}embed_tokens.weight"
 
-    def get_final_tensor_keys(self) -> List[str]:
+    def get_final_tensor_keys(self) -> list[str]:
         return ["lm_head.weight", f"{self._prefix}norm.weight"]
 
     # -- classification ----------------------------------------------------
@@ -238,7 +253,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
                 return True
         return False
 
-    def default_ignore_rules(self) -> List[str]:
+    def default_ignore_rules(self) -> list[str]:
         """BF16 modules of the reference ``Qwen3.8-Flash-Next-Mixed-w4a8`` pack.
 
         Qwen4-MoE additionally quantizes PLE key/value and MTP fc / o_proj.
@@ -247,22 +262,39 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         if self.include_ple_mtp:
             rules.remove(r"re:^mtp\.fc_.*")
             rules.remove(r"re:^mtp\.layers\.\d+\.self_attn\.o_proj(?:\.|$)")
-            rules[rules.index(r"re:.*self_attn\.o_proj(?:\.|$)")] = (
-                r"re:^(?:language_model\.)?model\..*self_attn\.o_proj(?:\.|$)"
-            )
+            o_proj = r"re:.*self_attn\.o_proj(?:\.|$)"
+            main_o_proj = r"re:^(?:language_model\.)?model\..*self_attn\.o_proj(?:\.|$)"
+            if self.recipe_force_int8:
+                # Preserve the PLE/MTP SlimQuant runtime exclusions, including
+                # buffers outside the set of linear quantization targets.
+                rules.remove(o_proj)
+                rules.extend((
+                    "lm_head",
+                    r"re:model\.language_model\.embed_tokens.*",
+                    r"re:.*(?:input|post_attention)_layernorm.*",
+                    r"re:.*\.norm\.weight$",
+                    r"re:.*self_attn\.(?:k_norm|q_norm).*",
+                    r"re:.*linear_attn\.A_log$",
+                    r"re:.*linear_attn\.dt_bias$",
+                    r"re:^mtp\.layers\.\d+\.self_attn\.(?:q_norm|k_norm)(?:\.|$)",
+                    r"re:^mtp\..*\.norm\.weight$",
+                    main_o_proj,
+                ))
+            else:
+                rules[rules.index(o_proj)] = main_o_proj
         return rules
 
-    def legacy_ignore_rules(self) -> List[str]:
+    def legacy_ignore_rules(self) -> list[str]:
         return list(QWEN38_LEGACY_IGNORE_RULES)
 
     def resolve_ignore(
         self,
-        ignore: Optional[Iterable[str]] = None,
+        ignore: Iterable[str] | None = None,
         quantize_only_experts: bool = False,
-        force_int8: Optional[Iterable[str]] = None,
-    ) -> List[str]:
+        force_int8: Iterable[str] | None = None,
+    ) -> list[str]:
         del force_int8
-        rules: List[str] = list(self.default_ignore_rules())
+        rules: list[str] = list(self.default_ignore_rules())
         if quantize_only_experts:
             for rule in self.legacy_ignore_rules():
                 if rule not in rules:
@@ -281,8 +313,8 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
     def checkpoint_keys_for_model_key(
         self,
         model_key: str,
-        weight_map: Dict[str, str],
-    ) -> List[str]:
+        weight_map: dict[str, str],
+    ) -> list[str]:
         """Fused experts are their own physical key; everything else is 1:1."""
         if model_key in weight_map:
             return [model_key]
@@ -290,13 +322,13 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
 
     def materialize_state_dict(
         self,
-        physical_state_dict: Dict[str, torch.Tensor],
+        physical_state_dict: dict[str, torch.Tensor],
         model_keys: Iterable[str],
         dtype: torch.dtype,
-        expected_shapes: Optional[Dict[str, Tuple[int, ...]]] = None,
-    ) -> Dict[str, torch.Tensor]:
+        expected_shapes: dict[str, tuple[int, ...]] | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Cast to ``dtype`` verbatim (source is already BF16, no MXFP4/FP8)."""
-        result: Dict[str, torch.Tensor] = {}
+        result: dict[str, torch.Tensor] = {}
         for key in model_keys:
             tensor = physical_state_dict.get(key)
             if tensor is None:
@@ -331,12 +363,12 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
                 continue
             if not os.path.isfile(src):
                 continue
-            if name.endswith(".safetensors") or name.endswith(".safetensors.index.json"):
+            if name.endswith((".safetensors", ".safetensors.index.json")):
                 continue
             if name in _QWEN38_AUX_NAMES or name.endswith(_QWEN38_AUX_SUFFIXES):
                 shutil.copy2(src, dst)
 
-    def adjust_config(self, cfg: Dict[str, Any]) -> None:
+    def adjust_config(self, cfg: dict[str, Any]) -> None:
         """Match the reference pack's ``config.json`` exactly."""
         text_cfg = cfg.get("text_config")
         if isinstance(text_cfg, dict):
@@ -351,10 +383,10 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         plan: Any,
         *,
         activation_bits: int,
-        present_modules: Optional[Iterable[str]] = None,
+        present_modules: Iterable[str] | None = None,
         pack_format: str = "slimquant",
         weight_dtype: str = "int8",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """``compression_config`` for Mixed-W4A8 / slimquant W8A8 / CT W8A8.
 
         Default ``pack_format=slimquant`` mirrors the reference Mixed-w4a8
@@ -396,8 +428,14 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
                 "use --pack-format compressed-tensors --weight-dtype fp8"
             )
         del activation_bits  # dynamic per-token INT8 activations are implied
-        expert_bits = _planned_expert_bits(plan)
         extra = self._ple_mtp_extra_for_plan(plan)
+        expert_modules = QWEN38_W4_MODULES
+        if self.include_ple_mtp and _main_w4_mtp_w8(plan):
+            expert_modules = MAIN_EXPERTS
+            extra += MTP_EXPERTS
+        elif self.recipe_force_int8:
+            raise ValueError("main_w4_mtp_w8 requires INT4 main and INT8 MTP experts")
+        expert_bits = _planned_expert_bits(plan, expert_modules)
         check_plan_matches_mixed_precision(
             plan, present_modules, expert_bits=expert_bits,
             extra_int8_modules=extra,
@@ -406,7 +444,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         if expert_bits == 8:
             experts_block = {
                 "format": "int8-per-channel",
-                "modules": list(QWEN38_W4_MODULES),
+                "modules": list(expert_modules),
                 "scope": "per_channel",
                 "weight_bits": 8,
             }
@@ -414,7 +452,7 @@ class Qwen38FlashNextCheckpointAdapter(FusedModelPolicy):
         else:
             experts_block = {
                 "format": "pack-int4-nibble",
-                "modules": list(QWEN38_W4_MODULES),
+                "modules": list(expert_modules),
                 "scope": "per_channel",
                 "weight_bits": 4,
             }
@@ -451,23 +489,27 @@ _M = "model.language_model.layers.*"
 _T = "mtp.layers.*"
 
 #: INT4 routed experts (fused rank-3, per-channel, nibble packed).
-QWEN38_W4_MODULES: Tuple[str, ...] = (
+MAIN_EXPERTS = (
     f"{_M}.mlp.experts.gate_up_proj",
     f"{_M}.mlp.experts.down_proj",
+)
+MTP_EXPERTS = (
     f"{_T}.mlp.experts.gate_up_proj",
     f"{_T}.mlp.experts.down_proj",
 )
 
+QWEN38_W4_MODULES = MAIN_EXPERTS + MTP_EXPERTS
+
 #: INT8 PLE n-gram embedding shards (per-channel).
-QWEN38_NGRAM_MODULES: Tuple[str, ...] = (
+QWEN38_NGRAM_MODULES: tuple[str, ...] = (
     f"{_M}.ple.ple_embedding.ngram_embedding.shard_*",
 )
-QWEN38_NGRAM_SCALE_MODULES: Tuple[str, ...] = (
+QWEN38_NGRAM_SCALE_MODULES: tuple[str, ...] = (
     f"{_M}.ple.ple_embedding.ngram_embedding.shard_*.weight_scale",
 )
 
 #: INT8 attention / shared-expert / linear-attention projections (W8A8).
-QWEN38_W8_MODULES: Tuple[str, ...] = (
+QWEN38_W8_MODULES: tuple[str, ...] = (
     f"{_M}.self_attn.q_proj",
     f"{_M}.self_attn.k_proj",
     f"{_M}.self_attn.v_proj",
@@ -485,7 +527,7 @@ QWEN38_W8_MODULES: Tuple[str, ...] = (
 )
 
 # Extra INT8 Linears in Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp.
-QWEN4_PLE_MTP_MODULES: Tuple[str, ...] = (
+QWEN4_PLE_MTP_MODULES: tuple[str, ...] = (
     f"{_M}.ple.key_proj",
     f"{_M}.ple.value_proj",
     "mtp.fc_embedding",
@@ -494,7 +536,7 @@ QWEN4_PLE_MTP_MODULES: Tuple[str, ...] = (
 )
 
 #: BF16 modules (verbatim copy of the reference pack's ``ignore``).
-QWEN38_IGNORE_RULES: Tuple[str, ...] = (
+QWEN38_IGNORE_RULES: tuple[str, ...] = (
     r"re:.*self_attn\.o_proj(?:\.|$)",
     r"re:.*linear_attn\.out_proj(?:\.|$)",
     r"re:.*linear_attn\.in_proj_a(?:\.|$)",
@@ -518,7 +560,7 @@ QWEN38_IGNORE_RULES: Tuple[str, ...] = (
 )
 
 #: ``--quantize-only-experts`` scope (legacy flag): everything else stays BF16.
-QWEN38_LEGACY_IGNORE_RULES: Tuple[str, ...] = (
+QWEN38_LEGACY_IGNORE_RULES: tuple[str, ...] = (
     r"re:.*self_attn\.(?:q|k|v)_proj$",
     r"re:.*mlp\.shared_expert\.(?:gate|up|down)_proj$",
     r"re:.*linear_attn\.in_proj_(?:qkv|z)$",
@@ -541,16 +583,24 @@ def _glob_matches(module_glob: str, module: str) -> bool:
     return cached.match(module) is not None
 
 
-_GLOB_CACHE: Dict[str, re.Pattern] = {}
+_GLOB_CACHE: dict[str, re.Pattern] = {}
 
 
-def _planned_expert_bits(plan: Any) -> int:
-    """Return 4 or 8 for planned routed-expert modules; default 4 if none."""
-    bits_seen = {
+def _expert_widths(plan: Any, modules: Sequence[str]) -> set[int]:
+    return {
         int(bits)
         for module, bits in plan.bits.items()
-        if any(_glob_matches(g, module) for g in QWEN38_W4_MODULES)
+        if any(_glob_matches(g, module) for g in modules)
     }
+
+
+def _main_w4_mtp_w8(plan: Any) -> bool:
+    return (_expert_widths(plan, MAIN_EXPERTS) == {4}
+            and _expert_widths(plan, MTP_EXPERTS) == {8})
+
+
+def _planned_expert_bits(plan: Any, modules: Sequence[str]) -> int:
+    bits_seen = _expert_widths(plan, modules)
     if not bits_seen:
         return 4
     if bits_seen == {8}:
@@ -558,26 +608,30 @@ def _planned_expert_bits(plan: Any) -> int:
     if bits_seen == {4}:
         return 4
     raise ValueError(
-        "mixed expert bit-widths in one pack are unsupported: "
+        "unsupported mixed expert bit-widths within the declared expert group: "
         f"{sorted(bits_seen)}"
     )
 
 
 def check_plan_matches_mixed_precision(
     plan: Any,
-    present_modules: Optional[Iterable[str]] = None,
+    present_modules: Iterable[str] | None = None,
     *,
-    expert_bits: Optional[int] = None,
+    expert_bits: int | None = None,
     extra_int8_modules: Sequence[str] = (),
 ) -> None:
     """Fail if the packed bit widths disagree with ``mixed_precision`` globs."""
     if expert_bits is None:
-        expert_bits = _planned_expert_bits(plan)
-    w4 = set(QWEN38_W4_MODULES)
+        if _main_w4_mtp_w8(plan):
+            extra_int8_modules = (*extra_int8_modules, *MTP_EXPERTS)
+            expert_bits = 4
+        else:
+            expert_bits = _planned_expert_bits(plan, QWEN38_W4_MODULES)
+    w4 = set(QWEN38_W4_MODULES) - set(extra_int8_modules)
     w8 = set(QWEN38_W8_MODULES) | set(QWEN38_NGRAM_MODULES) | set(extra_int8_modules)
     # Pure W8A8: experts share the INT8 allow-list with attn/shared/ngram.
     int8_ok = set(w8) | (set(w4) if int(expert_bits) == 8 else set())
-    bad: List[str] = []
+    bad: list[str] = []
     for module, bits in plan.bits.items():
         if bits == 4:
             if int(expert_bits) == 8:
@@ -606,13 +660,13 @@ def check_plan_matches_mixed_precision(
         )
 
 
-def _missing_planned_modules(plan: Any, present_modules: Optional[Iterable[str]]) -> List[str]:
+def _missing_planned_modules(plan: Any, present_modules: Iterable[str] | None) -> list[str]:
     """Reference globs that match checkpoint modules but are not quantised."""
     if not present_modules:
         return []
     planned = set(plan.bits)
     present = list(present_modules)
-    missing: List[str] = []
+    missing: list[str] = []
     for group in (QWEN38_W4_MODULES, QWEN38_W8_MODULES):
         for glob in group:
             hits = [m for m in present if _glob_matches(glob, m)]

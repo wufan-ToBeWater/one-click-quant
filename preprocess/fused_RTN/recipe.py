@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Recipe loading + phase gates for the fused RTN entry.
 
 Adapted from ``preprocess/fused_MOEQuant/recipe_gate.py``; diagnostics renamed
@@ -9,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +21,7 @@ _QUAROT = {"quarot"}
 _FLEX = {"flex_awq_ssz", "flex_smooth_quant", "flex_smooth"}
 
 
-def load_recipe(path: str) -> Dict[str, Any]:
+def load_recipe(path: str) -> dict[str, Any]:
     try:
         import yaml
     except ImportError as e:  # pragma: no cover - PyYAML is a hard dep elsewhere
@@ -27,28 +29,34 @@ def load_recipe(path: str) -> Dict[str, Any]:
             "fused_RTN requires PyYAML to load --preprocess-recipe"
         ) from e
     with open(path, encoding="utf-8") as f:
-        recipe = yaml.safe_load(f) or {}
+        recipe = yaml.safe_load(f)
+    if recipe is None:
+        return {}
     if not isinstance(recipe, dict):
-        raise TypeError(f"recipe must be a mapping, got {type(recipe)}")
+        raise TypeError(f"recipe must be a mapping: {path}")
     return recipe
 
 
-def transform_names(recipe: Dict[str, Any]) -> List[str]:
-    raw = recipe.get("transforms") or []
+def transform_names(recipe: dict[str, Any]) -> list[str]:
+    raw = recipe.get("transforms")
+    if raw is None:
+        return []
     if not isinstance(raw, list):
         raise TypeError(f"recipe.transforms must be a list, got {type(raw)}")
-    return [str(x).strip() for x in raw if str(x).strip()]
+    if any(not isinstance(name, str) or not name.strip() for name in raw):
+        raise ValueError("recipe.transforms must contain non-empty transform names")
+    return [name.strip() for name in raw]
 
 
-def flex_transform_names(recipe: Dict[str, Any]) -> List[str]:
-    out: List[str] = []
+def flex_transform_names(recipe: dict[str, Any]) -> list[str]:
+    out: list[str] = []
     for name in transform_names(recipe):
         if name in _FLEX or name.startswith("flex_"):
             out.append("flex_smooth_quant" if name == "flex_smooth" else name)
     return out
 
 
-def assert_no_quarot_layer_smoke_limits(recipe: Dict[str, Any]) -> None:
+def assert_no_quarot_layer_smoke_limits(recipe: dict[str, Any]) -> None:
     """Reject ``quarot.max_layers`` / ``max_experts``.
 
     The fused entry walks every layer; truncating QuaRot pairs would leave later
@@ -68,10 +76,10 @@ def assert_no_quarot_layer_smoke_limits(recipe: Dict[str, Any]) -> None:
         )
 
 
-def validate_recipe(recipe: Dict[str, Any]) -> List[str]:
+def validate_recipe(recipe: dict[str, Any]) -> list[str]:
     """Return transform names after enforcing fused-entry gates."""
     names = transform_names(recipe)
-    unknown: List[str] = []
+    unknown: list[str] = []
     from preprocess.transforms import TRANSFORM_REGISTRY
 
     for name in names:
@@ -106,8 +114,8 @@ def is_global_rank0() -> bool:
 
         if dist.is_available() and dist.is_initialized():
             return dist.get_rank() == 0
-    except Exception:  # noqa: BLE001 - torch may be absent during --dry-run
-        pass
+    except (ImportError, OSError, RuntimeError):
+        logger.debug("Distributed rank unavailable, checking environment", exc_info=True)
     for key in ("RANK", "LOCAL_RANK"):
         if key in os.environ:
             try:
