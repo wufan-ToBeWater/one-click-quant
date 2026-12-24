@@ -37,6 +37,17 @@ class KimiK31ProCheckpointAdapter(KimiK3Adapter):
     def set_runtime_code(self, path):
         self.code_dir = Path(path)
 
+    @staticmethod
+    def _dequantize_mxfp4(packed, scale, *, dtype, expected_shape):
+        # The preprocess decoder uses the same E2M1/UE8M0 layout and works
+        # with CPU-only PyTorch without importing unrelated Triton kernels.
+        from preprocess.unpack.mxfp4 import dequantize_weight_from_mxfp4
+
+        values = dequantize_weight_from_mxfp4(packed, scale, dtype=dtype)
+        if expected_shape is not None and tuple(values.shape) != tuple(expected_shape):
+            raise ValueError(f"MXFP4 dequantized shape {tuple(values.shape)} does not match {expected_shape}")
+        return values
+
     def copy_artifacts(self, source_dir, output_dir):
         super().copy_artifacts(source_dir, output_dir)
         for filename in ("modeling_kimi_k3.py", "modeling_kimi_linear.py"):

@@ -1,15 +1,16 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Model adapter registry for preprocess."""
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Type
-
 from preprocess.adapters.base import ModelAdapter
+from preprocess.adapters.deepseek_v3 import DeepSeekV2Adapter, DeepSeekV3Adapter
 from preprocess.adapters.kimi_k31_pro import KimiK31ProAdapter
-from preprocess.adapters.deepseek_v3 import DeepSeekV3Adapter
+from preprocess.adapters.qwen3 import Qwen3Adapter
 from preprocess.adapters.qwen3_8_flash_next import Qwen38FlashNextAdapter
 
-ADAPTER_REGISTRY: Dict[str, Type[ModelAdapter]] = {
+ADAPTER_REGISTRY: dict[str, type[ModelAdapter]] = {
     KimiK31ProAdapter.name: KimiK31ProAdapter,
     "kimi_k31": KimiK31ProAdapter,
     # K3 and K3.1 share the text projection naming; K3.1 adds optional DSA
@@ -17,6 +18,11 @@ ADAPTER_REGISTRY: Dict[str, Type[ModelAdapter]] = {
     "kimi_k3": KimiK31ProAdapter,
     "kimi": KimiK31ProAdapter,
     Qwen38FlashNextAdapter.name: Qwen38FlashNextAdapter,
+    Qwen3Adapter.name: Qwen3Adapter,
+    "Qwen3ForCausalLM": Qwen3Adapter,
+    DeepSeekV2Adapter.name: DeepSeekV2Adapter,
+    "deepseek_v2_lite": DeepSeekV2Adapter,
+    "DeepseekV2ForCausalLM": DeepSeekV2Adapter,
     DeepSeekV3Adapter.name: DeepSeekV3Adapter,
     # Aliases
     "qwen3.8-flash-next": Qwen38FlashNextAdapter,
@@ -30,7 +36,7 @@ ADAPTER_REGISTRY: Dict[str, Type[ModelAdapter]] = {
     "DeepseekV3ForCausalLM": DeepSeekV3Adapter,
 }
 
-def register_adapter(cls: Type[ModelAdapter]) -> Type[ModelAdapter]:
+def register_adapter(cls: type[ModelAdapter]) -> type[ModelAdapter]:
     """Decorator / helper to register a custom adapter class."""
     if not getattr(cls, "name", None):
         raise ValueError(f"{cls} must define a non-empty .name")
@@ -55,7 +61,7 @@ def get_adapter(name: str) -> ModelAdapter:
     return cls()
 
 
-def resolve_adapter_name(recipe: dict, config: Optional[dict] = None) -> str:
+def resolve_adapter_name(recipe: dict, config: dict | None = None) -> str:
     """Pick adapter id from recipe, then optional config hint."""
     if recipe.get("adapter"):
         return str(recipe["adapter"])
@@ -82,6 +88,10 @@ def resolve_adapter_name(recipe: dict, config: Optional[dict] = None) -> str:
         or "qwen4moe" in mt.replace("_", "")
     ):
         return "qwen3_8_flash_next"
+    if mt == "qwen3" or "qwen3forcausallm" in mt_compact:
+        return "qwen3"
+    if mt == "deepseek_v2" or "deepseekv2forcausallm" in mt_compact:
+        return "deepseek_v2"
     if "deepseek_v3" in mt or "deepseekv3" in mt.replace("_", ""):
         return "deepseek_v3"
     raise ValueError(
@@ -93,10 +103,12 @@ def resolve_adapter_name(recipe: dict, config: Optional[dict] = None) -> str:
 
 __all__ = [
     "ADAPTER_REGISTRY",
-    "ModelAdapter",
-    "KimiK31ProAdapter",
-    "Qwen38FlashNextAdapter",
+    "DeepSeekV2Adapter",
     "DeepSeekV3Adapter",
+    "KimiK31ProAdapter",
+    "ModelAdapter",
+    "Qwen3Adapter",
+    "Qwen38FlashNextAdapter",
     "get_adapter",
     "register_adapter",
     "resolve_adapter_name",

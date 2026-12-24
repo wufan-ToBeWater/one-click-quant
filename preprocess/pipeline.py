@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Preprocess pipeline: run selected transforms, write float HF checkpoint."""
 
 from __future__ import annotations
@@ -5,8 +7,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any
 
 import torch
 import torch.multiprocessing as mp
@@ -15,6 +18,7 @@ from loguru import logger
 
 from preprocess.adapters import get_adapter, resolve_adapter_name
 from preprocess.io import WeightStore, load_hf_config, resolve_disjoint_dirs
+from preprocess.online.quarot import finish_online_quarot
 from preprocess.transforms import TRANSFORM_REGISTRY
 from preprocess.transforms.base import PreprocessContext
 
@@ -22,7 +26,7 @@ from preprocess.transforms.base import PreprocessContext
 def _maybe_unpack_to_bf16(
     model_dir: str,
     save_dir: str,
-    recipe: Dict[str, Any],
+    recipe: dict[str, Any],
     adapter_name: str,
     *,
     num_gpus: int = 1,
@@ -73,7 +77,7 @@ def _maybe_unpack_to_bf16(
 def _maybe_unpack_kimi_mxfp4(
     model_dir: str,
     save_dir: str,
-    recipe: Dict[str, Any],
+    recipe: dict[str, Any],
     adapter_name: str,
     *,
     num_gpus: int = 1,
@@ -110,35 +114,50 @@ def _default_recipe_path() -> Path:
     return Path(__file__).resolve().parent / "recipes" / "kimi_k31_pro.yaml"
 
 
-def load_recipe(path: Optional[str | os.PathLike] = None) -> Dict[str, Any]:
+def load_recipe(path: str | os.PathLike | None = None) -> dict[str, Any]:
     p = Path(path) if path else _default_recipe_path()
     with open(p, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+        recipe = yaml.safe_load(f)
+    if recipe is None:
+        return {}
+    if not isinstance(recipe, dict):
+        raise TypeError(f"recipe must be a mapping: {p}")
+    return recipe
 
 
-def resolve_transforms(names: Sequence[str] | None, recipe: Dict[str, Any]) -> List[str]:
-    if names:
-        return list(names)
-    ordered = recipe.get("transforms") or ["quarot", "flex_awq_ssz", "flex_smooth_quant"]
+def resolve_transforms(names: Sequence[str] | None, recipe: dict[str, Any]) -> list[str]:
+    # An explicit empty sequence is the direct/no-transform recipe.
+    ordered = names if names is not None else recipe.get("transforms")
+    if ordered is None:
+        return ["quarot", "flex_awq_ssz", "flex_smooth_quant"]
+    if isinstance(ordered, str) or not isinstance(ordered, Sequence):
+        raise TypeError("recipe.transforms must be a list of transform names")
+    for name in ordered:
+        if not isinstance(name, str) or name not in TRANSFORM_REGISTRY:
+            raise ValueError(f"Unknown transform {name!r}. Available: {sorted(TRANSFORM_REGISTRY)}")
     return list(ordered)
 
 
-def layer_ids_for_rank(num_layers: int, rank: int, world_size: int) -> Set[int]:
+def layer_ids_for_rank(num_layers: int, rank: int, world_size: int) -> set[int]:
     """Round-robin layer assignment: ``i % world_size == rank``."""
     return {i for i in range(num_layers) if i % world_size == rank}
 
 
 def _write_preprocess_meta(
     save_dir: Path,
-    config: Dict[str, Any],
+    config: dict[str, Any],
     *,
     adapter_name: str,
-    tnames: List[str],
-    recipe_path: Optional[str | os.PathLike],
+    tnames: list[str],
+    recipe_path: str | os.PathLike | None,
     model_dir: str,
     gpus: int = 1,
 ) -> None:
     out_cfg = dict(config)
+    # Multi-rank merging reloads the original config after rank zero has
+    # materialized a separate output head in DeepSeekV3Adapter.prepare_weights.
+    if adapter_name in ("deepseek_v3", "deepseek_v2", "qwen3") and out_cfg.get("tie_word_embeddings"):
+        out_cfg["tie_word_embeddings"] = False
     out_cfg.pop("compression_config", None)
     out_cfg.pop("quantization_config", None)
     if isinstance(out_cfg.get("text_config"), dict):
@@ -170,16 +189,16 @@ def run_preprocess(
     model_dir: str | os.PathLike,
     save_dir: str | os.PathLike,
     *,
-    recipe_path: Optional[str | os.PathLike] = None,
-    transforms: Optional[Sequence[str]] = None,
+    recipe_path: str | os.PathLike | None = None,
+    transforms: Sequence[str] | None = None,
     device: str | torch.device = "cpu",
-    act_stats: Optional[Dict[str, torch.Tensor]] = None,
-    layer_ids: Optional[Set[int]] = None,
+    act_stats: dict[str, torch.Tensor] | None = None,
+    layer_ids: set[int] | None = None,
     rank: int = 0,
     world_size: int = 1,
     finalize: bool = True,
-    source_model_dir: Optional[str] = None,
-) -> "Path | WeightStore":
+    source_model_dir: str | None = None,
+) -> Path | WeightStore:
     """Apply preprocess transforms and optionally write a float checkpoint.
 
     When ``finalize=False`` (multi-GPU workers), returns the mutated
@@ -232,6 +251,7 @@ def run_preprocess(
             "source_model_dir": source_model_dir,
             "adapter": adapter_name,
             "skip_inline_unpack": True,
+            "finalize_online_quarot": True,
         },
         layer_ids=layer_ids,
         rank=rank,
@@ -251,8 +271,6 @@ def run_preprocess(
     adapter.prepare_weights(store, ctx)
     for name in tnames:
         ctx.extras["current_transform"] = name
-        if name not in TRANSFORM_REGISTRY:
-            raise ValueError(f"Unknown transform '{name}'. Available: {sorted(TRANSFORM_REGISTRY)}")
         cls = TRANSFORM_REGISTRY[name]
         logger.info("running transform: {} (rank={})", name, rank)
         cls().apply(store, ctx)
@@ -266,6 +284,7 @@ def run_preprocess(
         return store
 
     require_real_calibration_coverage(coverage)
+    finish_online_quarot(store, adapter, ctx.text_config, recipe, tnames, directory=save_dir)
     Path(save_dir).mkdir(parents=True, exist_ok=True)
     store.save(save_dir, copy_non_weights=True)
     _write_preprocess_meta(
@@ -314,9 +333,9 @@ def _worker_entry(
     world_size: int,
     model_dir: str,
     save_dir: str,
-    recipe_path: Optional[str],
-    transforms: Optional[List[str]],
-    act_stats_path: Optional[str],
+    recipe_path: str | None,
+    transforms: list[str] | None,
+    act_stats_path: str | None,
     source_model_dir: str,
 ) -> None:
     """One GPU worker: own layers, run transforms, dump dirty tensors."""
@@ -387,9 +406,9 @@ def run_preprocess_multiprocess(
     save_dir: str | os.PathLike,
     *,
     gpus: int,
-    recipe_path: Optional[str | os.PathLike] = None,
-    transforms: Optional[Sequence[str]] = None,
-    act_stats_path: Optional[str | os.PathLike] = None,
+    recipe_path: str | os.PathLike | None = None,
+    transforms: Sequence[str] | None = None,
+    act_stats_path: str | os.PathLike | None = None,
 ) -> Path:
     """Layer-parallel preprocess across ``gpus`` CUDA devices (not MoE EP)."""
     if gpus < 1:
@@ -443,7 +462,7 @@ def run_preprocess_multiprocess(
     )
     is_staging = _is_verified_staging(model_dir, source_model_dir, save_dir)
 
-    tlist = list(transforms) if transforms else None
+    tlist = list(transforms) if transforms is not None else None
     recipe_s = str(recipe_path) if recipe_path else None
     act_s = str(act_stats_path) if act_stats_path else None
 
@@ -461,14 +480,17 @@ def run_preprocess_multiprocess(
         join=True,
     )
 
-    from preprocess.calib import merge_calibration_coverage, require_real_calibration_coverage
+    from preprocess.calib import (
+        merge_calibration_coverage,
+        require_real_calibration_coverage,
+    )
 
     summaries = []
     for r in range(gpus):
         path = shard_dir / f"rank{r}.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(manifest.get("calibration_coverage"), dict):
-            raise ValueError(f"missing calibration coverage in preprocess worker manifest: {path}")
+            raise TypeError(f"missing calibration coverage in preprocess worker manifest: {path}")
         summaries.append(manifest["calibration_coverage"])
     coverage = merge_calibration_coverage(*summaries)
     require_real_calibration_coverage(coverage)
@@ -499,7 +521,8 @@ def run_preprocess_multiprocess(
                 if not sp.is_file():
                     raise FileNotFoundError(f"missing spill chunk: {sp}")
                 with safe_open(sp, framework="pt", device="cpu") as f:
-                    for k in f.keys():
+                    names = f.keys()
+                    for k in names:
                         store.set(k, f.get_tensor(k))
                         n_merged += 1
                         total_dirty += 1
@@ -541,6 +564,8 @@ def run_preprocess_multiprocess(
             len(deleted),
         )
 
+    finish_online_quarot(store, get_adapter(adapter_name), config.get("text_config") or config,
+                        recipe, tnames, directory=save_dir)
     # Staging BF16 (~1.3 TiB) + full copy will not fit on a 3.5 TiB /module.
     # When this run unpacked to its verified staging tree, rewrite dirty shards in-place and
     # rename staging -> save_dir (one volume, ~1 shard of temp space).

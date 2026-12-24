@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V3 preprocess adapter (MLA MoE structure glue).
 
 Weight layout (HF ``DeepseekV3ForCausalLM``)::
@@ -15,9 +17,9 @@ owns LN fuse / QuaRot pairs / UpDown resolution.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any
 
-from preprocess.adapters.base import ModelAdapter
+from preprocess.adapters.base import TiedEmbeddingAdapter
 from preprocess.unpack.fp8 import unpack_fp8_weights_inline
 
 if TYPE_CHECKING:
@@ -25,11 +27,12 @@ if TYPE_CHECKING:
     from preprocess.transforms.base import PreprocessContext
 
 
-def _is_dense_mlp(cfg: Dict[str, Any], layer_idx: int) -> bool:
-    return layer_idx < int(cfg.get("first_k_dense_replace", 0) or 0)
+def _is_dense_mlp(cfg: dict[str, Any], layer_idx: int) -> bool:
+    return (layer_idx < int(cfg.get("first_k_dense_replace", 0) or 0)
+            or layer_idx % int(cfg.get("moe_layer_freq") or 1) != 0)
 
 
-def _n_routed(cfg: Dict[str, Any]) -> int:
+def _n_routed(cfg: dict[str, Any]) -> int:
     return int(cfg.get("n_routed_experts") or cfg.get("num_experts") or 0)
 
 
@@ -41,7 +44,7 @@ def _attn_prefix(i: int) -> str:
     return f"{_layer_prefix(i)}.self_attn"
 
 
-def _mtp_layer_idx(cfg: Dict[str, Any]) -> Optional[int]:
+def _mtp_layer_idx(cfg: dict[str, Any]) -> int | None:
     n_next = int(cfg.get("num_nextn_predict_layers") or 0)
     if n_next <= 0:
         return None
@@ -49,7 +52,7 @@ def _mtp_layer_idx(cfg: Dict[str, Any]) -> Optional[int]:
     return int(cfg["num_hidden_layers"])
 
 
-def _decoder_layer_indices(cfg: Dict[str, Any]) -> List[int]:
+def _decoder_layer_indices(cfg: dict[str, Any]) -> list[int]:
     ids = list(range(int(cfg["num_hidden_layers"])))
     mtp = _mtp_layer_idx(cfg)
     if mtp is not None:
@@ -57,28 +60,27 @@ def _decoder_layer_indices(cfg: Dict[str, Any]) -> List[int]:
     return ids
 
 
-def _input_ln_targets(layer_idx: int) -> List[str]:
+def _input_ln_targets(cfg: dict[str, Any], layer_idx: int) -> list[str]:
     attn = _attn_prefix(layer_idx)
-    return [f"{attn}.q_a_proj", f"{attn}.kv_a_proj_with_mqa"]
+    query = "q_a_proj" if cfg.get("q_lora_rank", 1) else "q_proj"
+    return [f"{attn}.{query}", f"{attn}.kv_a_proj_with_mqa"]
 
 
-def _post_attn_ln_targets(cfg: Dict[str, Any], layer_idx: int) -> List[str]:
+def _post_attn_ln_targets(cfg: dict[str, Any], layer_idx: int) -> list[str]:
     prefix = _layer_prefix(layer_idx)
     if _is_dense_mlp(cfg, layer_idx):
         return [f"{prefix}.mlp.gate_proj", f"{prefix}.mlp.up_proj"]
     n = _n_routed(cfg)
-    names = [
-        f"{prefix}.mlp.gate",
-        f"{prefix}.mlp.shared_experts.gate_proj",
-        f"{prefix}.mlp.shared_experts.up_proj",
-    ]
+    names = [f"{prefix}.mlp.gate"]
+    if cfg.get("n_shared_experts", 1):
+        names.extend([f"{prefix}.mlp.shared_experts.gate_proj", f"{prefix}.mlp.shared_experts.up_proj"])
     for e in range(n):
         names.append(f"{prefix}.mlp.experts.{e}.gate_proj")
         names.append(f"{prefix}.mlp.experts.{e}.up_proj")
     return names
 
 
-class DeepSeekV3Adapter(ModelAdapter):
+class DeepSeekV3Adapter(TiedEmbeddingAdapter):
     """Adapter for DeepSeek-V3 (``model_type`` ``deepseek_v3``)."""
 
     name = "deepseek_v3"
@@ -86,7 +88,8 @@ class DeepSeekV3Adapter(ModelAdapter):
     def norm_affine(self) -> str:
         return "rms"
 
-    def prepare_weights(self, weights: "WeightStore", ctx: "PreprocessContext") -> None:
+    def prepare_weights(self, weights: WeightStore, ctx: PreprocessContext) -> None:
+        super().prepare_weights(weights, ctx)
         if ctx.extras.get("skip_inline_unpack"):
             return
         if not ctx.recipe.get("unpack_fp8_inline", False):
@@ -107,16 +110,17 @@ class DeepSeekV3Adapter(ModelAdapter):
 
     def build_ln_fuse_map(
         self,
-        cfg: Dict[str, Any],
-        num_layers: Optional[int] = None,
-    ) -> Dict[str, List[str]]:
+        cfg: dict[str, Any],
+        num_layers: int | None = None,
+    ) -> dict[str, list[str]]:
         del num_layers
-        ln_map: Dict[str, List[str]] = {}
+        ln_map: dict[str, list[str]] = {}
         for i in _decoder_layer_indices(cfg):
             prefix = _layer_prefix(i)
             attn = _attn_prefix(i)
-            ln_map[f"{prefix}.input_layernorm"] = _input_ln_targets(i)
-            ln_map[f"{attn}.q_a_layernorm"] = [f"{attn}.q_b_proj"]
+            ln_map[f"{prefix}.input_layernorm"] = _input_ln_targets(cfg, i)
+            if cfg.get("q_lora_rank", 1):
+                ln_map[f"{attn}.q_a_layernorm"] = [f"{attn}.q_b_proj"]
             ln_map[f"{attn}.kv_a_layernorm"] = [f"{attn}.kv_b_proj"]
             ln_map[f"{prefix}.post_attention_layernorm"] = _post_attn_ln_targets(cfg, i)
         ln_map["model.norm"] = ["lm_head"]
@@ -131,12 +135,12 @@ class DeepSeekV3Adapter(ModelAdapter):
 
     def build_rotate_pairs(
         self,
-        cfg: Dict[str, Any],
+        cfg: dict[str, Any],
         *,
         block_size: int = 32,
-        num_layers: Optional[int] = None,
-        num_experts: Optional[int] = None,
-    ) -> Tuple[List[Tuple[Dict[str, str], Dict[str, str]]], Dict[str, Any]]:
+        num_layers: int | None = None,
+        num_experts: int | None = None,
+    ) -> tuple[list[tuple[dict[str, str], dict[str, str]]], dict[str, Any]]:
         del num_layers
         if num_experts is None:
             num_experts = _n_routed(cfg)
@@ -145,7 +149,7 @@ class DeepSeekV3Adapter(ModelAdapter):
         kv_lora = int(cfg.get("kv_lora_rank") or 0)
         qk_rope = int(cfg.get("qk_rope_head_dim") or 0)
 
-        meta: Dict[str, Any] = {
+        meta: dict[str, Any] = {
             "rot": {"size": hidden, "mode": "hadamard", "block_size": block_size},
             "qk_rope": qk_rope,
         }
@@ -162,11 +166,11 @@ class DeepSeekV3Adapter(ModelAdapter):
                 "block_size": block_size,
             }
 
-        pairs: List[Tuple[Dict[str, str], Dict[str, str]]] = []
+        pairs: list[tuple[dict[str, str], dict[str, str]]] = []
         mtp = _mtp_layer_idx(cfg)
 
-        pre_left: Dict[str, str] = {}
-        pre_right: Dict[str, str] = {
+        pre_left: dict[str, str] = {}
+        pre_right: dict[str, str] = {
             "model.embed_tokens": "rot",
             "lm_head": "rot",
         }
@@ -179,13 +183,13 @@ class DeepSeekV3Adapter(ModelAdapter):
             # Rotating eh_proj alone would silently break MTP / speculative decoding.
         pairs.append((pre_left, pre_right))
 
-        left: Dict[str, str] = {}
-        right: Dict[str, str] = {}
+        left: dict[str, str] = {}
+        right: dict[str, str] = {}
         for i in _decoder_layer_indices(cfg):
             attn = _attn_prefix(i)
             prefix = _layer_prefix(i)
-            right[f"{attn}.q_a_proj"] = "rot"
-            right[f"{attn}.kv_a_proj_with_mqa"] = "rot"
+            for module in _input_ln_targets(cfg, i):
+                right[module] = "rot"
             left[f"{attn}.o_proj"] = "rot"
             if _is_dense_mlp(cfg, i):
                 right[f"{prefix}.mlp.gate_proj"] = "rot"
@@ -193,9 +197,10 @@ class DeepSeekV3Adapter(ModelAdapter):
                 left[f"{prefix}.mlp.down_proj"] = "rot"
             else:
                 right[f"{prefix}.mlp.gate"] = "rot"
-                right[f"{prefix}.mlp.shared_experts.gate_proj"] = "rot"
-                right[f"{prefix}.mlp.shared_experts.up_proj"] = "rot"
-                left[f"{prefix}.mlp.shared_experts.down_proj"] = "rot"
+                if cfg.get("n_shared_experts", 1):
+                    right[f"{prefix}.mlp.shared_experts.gate_proj"] = "rot"
+                    right[f"{prefix}.mlp.shared_experts.up_proj"] = "rot"
+                    left[f"{prefix}.mlp.shared_experts.down_proj"] = "rot"
                 for e in range(num_experts):
                     right[f"{prefix}.mlp.experts.{e}.gate_proj"] = "rot"
                     right[f"{prefix}.mlp.experts.{e}.up_proj"] = "rot"
@@ -203,8 +208,8 @@ class DeepSeekV3Adapter(ModelAdapter):
         pairs.append((left, right))
 
         if q_lora:
-            lb: Dict[str, str] = {}
-            rb: Dict[str, str] = {}
+            lb: dict[str, str] = {}
+            rb: dict[str, str] = {}
             for i in _decoder_layer_indices(cfg):
                 attn = _attn_prefix(i)
                 lb[f"{attn}.q_a_proj"] = "rot_b_proj"
@@ -212,8 +217,8 @@ class DeepSeekV3Adapter(ModelAdapter):
             pairs.append((lb, rb))
 
         if kv_lora:
-            lk: Dict[str, str] = {}
-            rk: Dict[str, str] = {}
+            lk: dict[str, str] = {}
+            rk: dict[str, str] = {}
             for i in _decoder_layer_indices(cfg):
                 attn = _attn_prefix(i)
                 lk[f"{attn}.kv_a_proj_with_mqa"] = "rot_kv_block"
@@ -222,7 +227,20 @@ class DeepSeekV3Adapter(ModelAdapter):
 
         return pairs, meta
 
-    def resolve_up_down(self, up_module: str) -> Optional[str]:
+    def build_ov_pairs(self, cfg):
+        """kv_b_proj stores [non-rotary key, value] rows for each MLA head."""
+        if not all(cfg.get(k) for k in ("num_attention_heads", "qk_nope_head_dim", "v_head_dim")):
+            return []
+        return [
+            {"source": f"{_attn_prefix(i)}.kv_b_proj", "target": f"{_attn_prefix(i)}.o_proj",
+                 "heads": cfg["num_attention_heads"], "key_dim": cfg["qk_nope_head_dim"],
+                 "value_dim": cfg["v_head_dim"],
+                 "num_key_value_heads": cfg.get("num_key_value_heads") or cfg["num_attention_heads"],
+                 "group_method": "mean"}
+            for i in _decoder_layer_indices(cfg)
+        ]
+
+    def resolve_up_down(self, up_module: str) -> str | None:
         m = re.match(r"(.*\.mlp\.shared_experts)\.up_proj$", up_module)
         if m:
             return f"{m.group(1)}.down_proj"
@@ -233,3 +251,9 @@ class DeepSeekV3Adapter(ModelAdapter):
         if m:
             return f"{m.group(1)}.down_proj"
         return None
+
+
+class DeepSeekV2Adapter(DeepSeekV3Adapter):
+    """HF DeepSeek-V2 / Lite shares the MLA graph, with optional direct Q."""
+
+    name = "deepseek_v2"

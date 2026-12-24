@@ -5,8 +5,8 @@
 import os
 import re
 import shutil
-import sys
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from collections.abc import Iterable
+from typing import Any
 
 import torch
 from safetensors import safe_open
@@ -112,7 +112,7 @@ class KimiK3Adapter(ModelAdapter):
         self,
         config: Any,
         dtype: torch.dtype,
-        attn_implementation: Optional[str] = None,
+        attn_implementation: str | None = None,
     ):
         from . import kimi_k3_utils
 
@@ -144,7 +144,7 @@ class KimiK3Adapter(ModelAdapter):
     def get_layer_prefix(self, block_idx: int) -> str:
         return f"language_model.model.layers.{block_idx}."
 
-    def get_final_tensor_keys(self) -> List[str]:
+    def get_final_tensor_keys(self) -> list[str]:
         keys = [
             "language_model.lm_head.weight",
             "language_model.model.norm.weight",
@@ -162,8 +162,8 @@ class KimiK3Adapter(ModelAdapter):
     def checkpoint_keys_for_model_key(
         self,
         model_key: str,
-        weight_map: Dict[str, str],
-    ) -> List[str]:
+        weight_map: dict[str, str],
+    ) -> list[str]:
         if model_key in weight_map:
             return [model_key]
         if model_key.endswith(".weight"):
@@ -185,13 +185,11 @@ class KimiK3Adapter(ModelAdapter):
 
     def materialize_state_dict(
         self,
-        physical_state_dict: Dict[str, torch.Tensor],
+        physical_state_dict: dict[str, torch.Tensor],
         model_keys: Iterable[str],
         dtype: torch.dtype,
-        expected_shapes: Optional[Dict[str, Tuple[int, ...]]] = None,
-    ) -> Dict[str, torch.Tensor]:
-        from .. import quant_utils
-
+        expected_shapes: dict[str, tuple[int, ...]] | None = None,
+    ) -> dict[str, torch.Tensor]:
         expected_shapes = expected_shapes or {}
         logical_state_dict = {}
         for model_key in model_keys:
@@ -226,7 +224,7 @@ class KimiK3Adapter(ModelAdapter):
                     f"Kimi MXFP4 logical weight {model_key} requires both "
                     f"{packed_key} and {scale_key}."
                 )
-            logical_state_dict[model_key] = quant_utils.dequantize_weight_from_mxfp4(
+            logical_state_dict[model_key] = self._dequantize_mxfp4(
                 packed,
                 scale,
                 dtype=dtype,
@@ -234,7 +232,15 @@ class KimiK3Adapter(ModelAdapter):
             )
         return logical_state_dict
 
-    def get_tied_gptq_source(self, layer_name: str) -> Optional[str]:
+    @staticmethod
+    def _dequantize_mxfp4(packed, scale, *, dtype, expected_shape):
+        from .. import quant_utils
+
+        return quant_utils.dequantize_weight_from_mxfp4(
+            packed, scale, dtype=dtype, expected_shape=expected_shape
+        )
+
+    def get_tied_gptq_source(self, layer_name: str) -> str | None:
         if not layer_name.endswith(".w3"):
             return None
         return layer_name.removesuffix(".w3") + ".w1"
@@ -243,7 +249,7 @@ class KimiK3Adapter(ModelAdapter):
         self,
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor]:
         del position_ids
         return {
             "block_residual": hidden_states.new_zeros(
@@ -253,7 +259,7 @@ class KimiK3Adapter(ModelAdapter):
             )
         }
 
-    def move_block_state(self, block_state: Any, device: Optional[str]) -> Any:
+    def move_block_state(self, block_state: Any, device: str | None) -> Any:
         if block_state is None or device is None:
             return block_state
         return {
@@ -305,14 +311,14 @@ class KimiK3Adapter(ModelAdapter):
 
         kimi_k3_utils.prepare_kimi_k3_model(model, config, dtype)
 
-    def default_ignore_rules(self) -> List[str]:
+    def default_ignore_rules(self) -> list[str]:
         return [
             r"re:(?:.*\.)?lm_head$",
             r"re:^vision_tower\..*",
             r"re:^mm_projector\..*",
         ]
 
-    def legacy_ignore_rules(self) -> List[str]:
+    def legacy_ignore_rules(self) -> list[str]:
         return [
             r"re:.*model\.embed_tokens(?:\..*)?$",
             r"re:.*\.self_attn\..*",
@@ -325,7 +331,7 @@ class KimiK3Adapter(ModelAdapter):
             r"re:.*\.output_attn_res_(proj|norm)(?:\..*)?$",
         ]
 
-    def set_quantization_config(self, config: Any, quantization_config: Dict[str, Any]) -> None:
+    def set_quantization_config(self, config: Any, quantization_config: dict[str, Any]) -> None:
         config.quantization_config = quantization_config
         config.text_config.quantization_config = quantization_config
 
@@ -363,7 +369,7 @@ class KimiK3Adapter(ModelAdapter):
                     names.add(f"{prefix}.{expert_idx}.{projection}")
         return names
 
-    def count_extra_shards(self, weight_map: Dict[str, str]) -> int:
+    def count_extra_shards(self, weight_map: dict[str, str]) -> int:
         return len(
             {
                 filename
@@ -375,11 +381,11 @@ class KimiK3Adapter(ModelAdapter):
     def save_extra_weights(
         self,
         weight_dir: str,
-        weight_map: Dict[str, str],
+        weight_map: dict[str, str],
         packed_model_path: str,
         next_shard_id: int,
         num_output_shards: int,
-        safetensors_index: Dict[str, str],
+        safetensors_index: dict[str, str],
     ) -> int:
         extra_files = sorted(
             {
@@ -393,7 +399,8 @@ class KimiK3Adapter(ModelAdapter):
             with safe_open(
                 os.path.join(weight_dir, filename), framework="pt", device="cpu"
             ) as handle:
-                for key in handle.keys():
+                keys = handle.keys()
+                for key in keys:
                     if key.startswith(self._extra_prefixes):
                         tensor = handle.get_tensor(key)
                         if tensor.is_floating_point():

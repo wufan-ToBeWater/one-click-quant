@@ -32,6 +32,7 @@ class ActivationCollector:
         self.seed = seed
         self.samples, self.priorities, self.statistics, self.generators = {}, {}, {}, {}
         self.handles = []
+        self._retained_bytes = 0
         self.mask = None
         self.expected = set()
         self.include = tuple(include) if include is not None else ("*",)
@@ -84,8 +85,9 @@ class ActivationCollector:
             stats["abs_max"] = torch.maximum(stats["abs_max"], block.abs().amax(0))
             stats["abs_sum"] += block.double().abs().sum(0)
             old = self.samples.get(name, torch.empty(0, width))
-            used = sum(t.numel() * t.element_size() for t in self.samples.values())
-            remaining = (2**63 - 1 if self.max_bytes is None else self.max_bytes) - used
+            # Account for just this observer change. Traversing thousands of
+            # other expert buffers on each routed call is quadratic.
+            remaining = (2**63 - 1 if self.max_bytes is None else self.max_bytes) - self._retained_bytes
             token_limit = self.max_tokens if self.max_tokens is not None else 2**63 - 1
             capacity = min(token_limit, len(old) + max(0, remaining // (4 * width)))
             if self.fair_share:
@@ -96,6 +98,7 @@ class ActivationCollector:
                                     torch.rand(len(block), generator=generator)])
             indices = priorities.topk(min(capacity, len(priorities)), largest=False).indices
             self.samples[name] = torch.cat([old, block])[indices]
+            self._retained_bytes += (len(indices) - len(old)) * width * block.element_size()
             self.priorities[name] = priorities[indices]
 
     def attach(self, model, *, include=None, exclude=(), prefix="", mask_provider=None):
@@ -214,38 +217,52 @@ class LiveWeightStore:
 @torch.no_grad()
 def collect_stages(model, batches, recipe, adapter, output_dir, *, device="cpu",
                    quant_specs=None, max_tokens=512, max_bytes=256 * 1024**2,
-                   config=None, forward=None, provenance=None, source_model=None):
+                   config=None, forward=None, provenance=None, source_model=None, seed=1234, stage_includes=None):
     """Collect each pre-transform stage, then apply it to the live float model.
 
+    With output_dir=None, retain only the current Flex cache in memory.
     Mutates the supplied model. Large-model callers can use collect_inputs on
     each resident block with their existing adapter's stateful forward instead.
     """
-    from preprocess.calib import load_act_stats
     from preprocess.transforms import TRANSFORM_REGISTRY
     from preprocess.transforms.base import PreprocessContext
 
     batches = list(batches)
     if not batches:
         raise ValueError("calibration dataset is empty")
+    if recipe.get("transforms") and hasattr(adapter, "prepare_live_model"):
+        adapter.prepare_live_model(model)
+    if config is None and hasattr(getattr(model, "config", None), "to_dict"):
+        config = model.config.to_dict()
     store = LiveWeightStore(model)
     prior, records = [], []
     for transform in recipe.get("transforms", []):
-        collector = ActivationCollector(max_tokens=max_tokens, max_bytes=max_bytes)
-        collect_inputs(model, batches, collector, forward=forward)
-        path = Path(output_dir) / (("+".join(prior) or "source") + ".pt")
-        collector.save(path, transforms=prior, quant_specs=quant_specs, provenance=provenance)
+        cache = {}
+        if output_dir is not None or transform.startswith("flex_"):
+            collector = ActivationCollector(max_tokens=max_tokens, max_bytes=max_bytes, seed=seed)
+            include = (stage_includes or {}).get(transform, ("*",))
+            collect_inputs(model, batches, collector, forward=forward, include=include)
+            if output_dir is not None:
+                path = Path(output_dir) / (("+".join(prior) or "source") + ".pt")
+                collector.save(path, transforms=prior, quant_specs=quant_specs, provenance=provenance)
+            cache = collector.cache(transforms=prior, quant_specs=quant_specs, provenance=provenance)
+            del collector
         stage_recipe = {**recipe}
         if transform.startswith("flex_"):
             stage_recipe[transform] = {**recipe.get(transform, {}), "use_calib_acts": True}
         ctx = PreprocessContext(model_dir=str(source_model or ""), config=config or {}, recipe=stage_recipe,
                                 device=torch.device(device), adapter=adapter,
-                                act_stats=load_act_stats(path),
+                                act_stats=cache,
                                 extras={"applied_transforms": list(prior), "current_transform": transform,
-                                        "quality_records": records})
+                                        "quality_records": records, "finalize_online_quarot": True})
         if quant_specs is not None:
             ctx.extras["quant_specs"] = quant_specs
         TRANSFORM_REGISTRY[transform]().apply(store, ctx)
+        del ctx, cache
         prior.append(transform)
+    from preprocess.online.quarot import finish_online_quarot
+    text_config = (config or {}).get("text_config") or config or {}
+    finish_online_quarot(store, adapter, text_config, recipe, prior, model=model)
     return records
 
 
@@ -262,6 +279,7 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=32768)
     parser.add_argument("--max-bytes", type=int, default=256 * 1024**2)
     parser.add_argument("--max-samples", type=int, default=32)
+    parser.add_argument("--seed", type=int, default=1234, help="Per-module activation sampling seed")
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--include", action="append", default=None)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -295,6 +313,7 @@ def main():
         raise ValueError("calibration dataset is empty")
     if args.recipe:
         import yaml
+
         from preprocess.adapters import get_adapter, resolve_adapter_name
         recipe = yaml.safe_load(Path(args.recipe).read_text())
         config = model.config.to_dict()
@@ -305,10 +324,10 @@ def main():
             specs = {n: QuantSpec(**spec) for n, spec in payload["quant_specs"].items()}
         collect_stages(model, batches, recipe, get_adapter(resolve_adapter_name(recipe, config)),
                        args.output, device=args.device, config=config,
-                       max_tokens=args.max_tokens, max_bytes=args.max_bytes, quant_specs=specs,
+                       max_tokens=args.max_tokens, max_bytes=args.max_bytes, quant_specs=specs, seed=args.seed,
                        provenance=provenance, source_model=args.source_model or args.model)
     else:
-        collector = ActivationCollector(max_tokens=args.max_tokens, max_bytes=args.max_bytes)
+        collector = ActivationCollector(max_tokens=args.max_tokens, max_bytes=args.max_bytes, seed=args.seed)
         collect_inputs(model, batches, collector, include=args.include or ["*"])
         collector.save(args.output, provenance=provenance)
 
