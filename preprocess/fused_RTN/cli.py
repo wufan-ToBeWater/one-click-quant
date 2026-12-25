@@ -159,8 +159,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip QuaRot even when the recipe lists it (debug / GPTQ-free checks)",
     )
-    p.add_argument("--expert-chunk-size", type=int, default=0,
-                   help="Fused Qwen routed experts per chunk for Direct or up-down AWQ (0 disables)")
+    p.add_argument(
+        "--expert-chunk-size",
+        type=int,
+        default=0,
+        help="Fused Qwen experts per chunk for integer RTN, SSZ or clipped RTN (0 disables)",
+    )
     p.add_argument(
         "--layer-budget-gb",
         type=float,

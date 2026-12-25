@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Channel-wise RTN/SSZ quantization + slimquant_w4a8 packing.
+"""Channel-wise RTN/SSZ/clipped RTN quantization + slimquant_w4a8 packing.
 
 Math mirrors ``utils/MoE-Quant/src/quant_utils.find_quantization_meta`` (the
 symmetric GPTQ meta the packer consumes) and
@@ -39,10 +39,13 @@ match the scheme it claims, so the adapter decides via
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import torch
 
 __all__ = [
     "chunk_rows_for",
+    "clipped_rtn_channelwise",
     "dequant_slimquant",
     "pack_fp8_rtn",
     "pack_int4_nibbles",
@@ -50,15 +53,19 @@ __all__ = [
     "rtn_channelwise",
     "rtn_channelwise_fp8",
     "ssz_channelwise",
+    "validate_clip_ratios",
 ]
 
 
 def chunk_rows_for(
     in_features: int,
     *,
-    budget_bytes: int = 128 * 1024**2,
+    budget_bytes: int | None = None,
+    method: str = "rtn",
 ) -> int:
     """Row slice that keeps the fp32 working set near ``budget_bytes``."""
+    if budget_bytes is None:
+        budget_bytes = (128 if method == "rtn" else 32) * 1024**2
     in_features = max(int(in_features), 1)
     return max(1, int(budget_bytes) // (4 * in_features))
 
@@ -104,6 +111,55 @@ def rtn_channelwise(
         q.to(torch.int8).reshape(*prefix, -1),
         scale.reshape(*prefix, 1),
     )
+
+
+DEFAULT_CLIP_RATIOS = (1.0, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70)
+
+
+def validate_clip_ratios(ratios) -> tuple[float, ...]:
+    """The unmodified RTN grid is always the first candidate."""
+    if not isinstance(ratios, (tuple, list)) or not ratios:
+        raise ValueError("clip_ratios must be a nonempty list starting at 1.0")
+    if any(type(r) not in (int, float) or not 0 < r <= 1 for r in ratios):
+        raise ValueError("clip_ratios must contain numbers in (0, 1]")
+    if ratios[0] != 1 or any(a <= b for a, b in pairwise(ratios)):
+        raise ValueError("clip_ratios must strictly decrease from 1.0")
+    return tuple(float(r) for r in ratios)
+
+
+@torch.no_grad()
+def clipped_rtn_channelwise(
+    weight: torch.Tensor,
+    bits: int = 4,
+    *,
+    round_scale_bf16: bool = True,
+    clip_ratios=DEFAULT_CLIP_RATIOS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Search signed W4 scales per output channel using the actual stored precision.
+
+    Returns unpacked codes and unadjusted scales, just like rtn_channelwise.
+    Process one ratio at a time. The caller can bound row memory via chunk_rows.
+    """
+    if bits != 4 or not weight.is_floating_point() or not weight.numel():
+        raise ValueError("clipped_rtn requires a nonempty floating W4 input")
+    ratios = validate_clip_ratios(clip_ratios)
+    rows, prefix = _as_rows(weight)
+    w = rows.float()
+    base = w.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 7
+    best_scale = base.bfloat16().float() if round_scale_bf16 else base
+    best_codes = torch.round(w / best_scale).clamp(-8, 7)
+    best_loss = (w - best_codes * best_scale).square().sum(dim=1, keepdim=True)
+    for ratio in ratios[1:]:
+        scale = (base * ratio).clamp_min(torch.finfo(torch.float32).tiny)
+        if round_scale_bf16:
+            scale = scale.bfloat16().float()
+        codes = torch.round(w / scale).clamp(-8, 7)
+        loss = (w - codes * scale).square().sum(dim=1, keepdim=True)
+        better = loss < best_loss
+        best_codes = torch.where(better, codes, best_codes)
+        best_scale = torch.where(better, scale, best_scale)
+        best_loss = torch.where(better, loss, best_loss)
+    return best_codes.to(torch.int8).reshape(*prefix, -1), best_scale.reshape(*prefix, 1)
 
 
 @torch.no_grad()
@@ -255,6 +311,7 @@ def pack_slimquant_rtn(
     weight_method: str = "rtn",
     ssz_step: int = 10,
     ssz_keep_codes: bool = False,
+    clip_ratios: tuple[float, ...] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Quantise + pack one channel-wise weight into slimquant / FP8 artifacts.
 
@@ -268,8 +325,14 @@ def pack_slimquant_rtn(
     """
     dtype = str(weight_dtype or "int8").lower()
     method = str(weight_method or "rtn").lower()
-    if method not in ("rtn", "ssz"):
-        raise ValueError(f"unsupported weight_method={weight_method!r}; use rtn|ssz")
+    if method not in ("rtn", "ssz", "clipped_rtn"):
+        raise ValueError(f"unsupported weight_method={weight_method!r}; use rtn|ssz|clipped_rtn")
+    if method == "clipped_rtn":
+        if bits != 4 or dtype != "int8":
+            raise ValueError("clipped_rtn only supports integer W4")
+        clip_ratios = validate_clip_ratios(DEFAULT_CLIP_RATIOS if clip_ratios is None else clip_ratios)
+    elif clip_ratios is not None:
+        raise ValueError("clip_ratios requires clipped_rtn")
     if dtype == "fp8" and method == "ssz":
         raise ValueError("FP8 packing cannot use SSZ")
     if dtype == "fp8":
@@ -294,6 +357,9 @@ def pack_slimquant_rtn(
         if method == "ssz":
             kwargs["step"] = int(ssz_step)
             kwargs["keep_codes"] = ssz_keep_codes
+        elif method == "clipped_rtn":
+            quantize = clipped_rtn_channelwise
+            kwargs["clip_ratios"] = clip_ratios
         codes, chunk_scale = quantize(rows[start:end], bits, **kwargs)
         if bits == 4:
             codes = pack_int4_nibbles(codes)

@@ -228,7 +228,7 @@ def emit_bucket(
             weight,
             chunk_rows=rtn.chunk_rows_for(
                 weight.shape[-1],
-                budget_bytes=(32 if spec.weight_method == "ssz" else 128) * 1024**2,
+                method=spec.weight_method,
             ),
         )
         writer.add(
@@ -720,6 +720,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
     refs = targets.module_refs_from_keys(all_logical, leaves=leaves, leaf_patterns=leaf_patterns)
     if weight_dtype == "fp8" and pack_format != "compressed-tensors":
         raise ValueError(f"FP8 weights require --pack-format compressed-tensors (got {pack_format!r})")
+    weight_cfg = recipe.get("weight_quantization")
     plan = targets.build_quant_plan(
         refs,
         mq_adapter=ckpt_adapter,
@@ -732,6 +733,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
         leaves=leaves,
         leaf_patterns=leaf_patterns,
         weight_methods=_recipe_weight_methods(recipe),
+        clip_ratios=weight_cfg.get("clip_ratios") if isinstance(weight_cfg, dict) else None,
         ssz_step=_recipe_ssz_step(recipe),
         protected_rules=(
             list(getattr(model_policy, "protected_module_rules", ()))
@@ -1184,6 +1186,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
                     "source_config_identity": finalize.core_config_identity(raw_cfg),
                     "weight_methods": dict(plan.weight_methods),
                     "ssz_steps": dict(plan.ssz_steps),
+                    **({"clip_ratios": plan.clip_ratios} if plan.clip_ratios else {}),
                     "config_section": getattr(ckpt_adapter, "quant_config_section", "quantization_config"),
                     **model_metadata,
                     "preprocess_recipe": str(ns.preprocess_recipe),
@@ -1196,7 +1199,7 @@ def _run_fused(ns: SimpleNamespace, resumable: bool) -> None:
                 json.dumps(
                     {
                         "search_version": 3,
-                        "quantizer": "rtn_or_ssz",
+                        "quantizer": "clipped_rtn" if plan.clip_ratios else "rtn_or_ssz",
                         "records": [record for part in gathered_quality for record in part],
                         "resumed": bool(resumable),
                         "scope": "searches executed in this invocation; not end-to-end task accuracy",

@@ -14,6 +14,7 @@ import torch
 from safetensors import safe_open
 
 from .layer_flex import apply_layer_flex
+from .rtn import chunk_rows_for
 from .stores import DeviceWeightStore
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ def validate(ns, recipe, transforms, naming, specs):
     if not count:
         return
     if count < 0 or getattr(ns, "calib_data", None) or getattr(ns, "ep_layout", None) == "expert":
-        raise ValueError("expert chunks require positive size, layer ownership and offline activation stats")
+        raise ValueError("expert chunks require positive size and layer ownership without --calib-data")
     if recipe.get("adapter") != "qwen3_8_flash_next":
         raise ValueError("expert chunks require bare fused Qwen gate_up_proj and down_proj tensors")
     for stage in transforms:
@@ -44,8 +45,8 @@ def validate(ns, recipe, transforms, naming, specs):
     for prefix in naming.prefixes:
         for key in pair(prefix):
             spec = specs.get(key)
-            if spec is None or spec.weight_method != "rtn" or spec.weight_dtype != "int8":
-                raise ValueError(f"expert chunks need both routed projections on integer RTN: {key}")
+            if spec is None or spec.weight_dtype != "int8":
+                raise ValueError(f"expert chunks need both routed projections on integer quantization: {key}")
 
 
 @torch.no_grad()
@@ -80,7 +81,10 @@ def pack_pair(loader, prefix, ctx, specs, plan, writer, chunk_size, budget, tran
                 apply_layer_flex(store, ctx, ctx.recipe, transform_names=list(transforms))
             for key in keys:
                 weight = store.pop(key)
-                packed = specs[key].pack(weight, chunk_rows=max(1, (128 << 20) // (4 * weight.size(-1))))
+                spec = specs[key]
+                packed = spec.pack(
+                    weight, chunk_rows=chunk_rows_for(weight.size(-1), method=spec.weight_method)
+                )
                 for suffix, output in (("weight", key), ("weight_scale", plan.scale_key(key))):
                     if output not in buffers:
                         value = packed[suffix]

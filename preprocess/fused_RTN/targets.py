@@ -31,6 +31,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from .rtn import DEFAULT_CLIP_RATIOS, validate_clip_ratios
+
 logger = logging.getLogger(__name__)
 
 # Leaves SlimQuant can wrap. The output head (lm_head) always stays BF16.
@@ -116,6 +118,7 @@ class QuantPlan:
     weight_methods: Dict[str, str] = field(default_factory=dict)
     ssz_steps: Dict[str, int] = field(default_factory=dict)
     ssz_keep_int4_codes: bool = False
+    clip_ratios: tuple[float, ...] | None = None
 
     def bits_for(self, module: str) -> int:
         return int(self.bits.get(module, 0))
@@ -227,6 +230,7 @@ def build_quant_plan(
     leaf_patterns: Sequence[re.Pattern] = (),
     weight_methods: Dict[int, str] | None = None,
     ssz_step: int = 10,
+    clip_ratios: Sequence[float] | None = None,
     protected_rules: Sequence[str] = (),
 ) -> QuantPlan:
     """Classify every Linear module into INT4 / INT8 / FP8 / BF16."""
@@ -237,8 +241,14 @@ def build_quant_plan(
         raise ValueError(f"unsupported weight_dtype={weight_dtype!r}; use int8|fp8")
     methods = {int(bits): str(method).lower() for bits, method in (weight_methods or {}).items()}
     for bits, method in methods.items():
-        if bits not in (4, 8) or method not in ("rtn", "ssz"):
-            raise ValueError(f"unsupported weight method {bits}={method!r}; use rtn|ssz")
+        if bits not in (4, 8) or method not in ("rtn", "ssz", "clipped_rtn"):
+            raise ValueError(f"unsupported weight method {bits}={method!r}; use rtn|ssz|clipped_rtn")
+        if method == "clipped_rtn" and (bits != 4 or dtype != "int8"):
+            raise ValueError("clipped_rtn only supports integer W4")
+    if methods.get(4) == "clipped_rtn":
+        clip_ratios = validate_clip_ratios(DEFAULT_CLIP_RATIOS if clip_ratios is None else clip_ratios)
+    elif clip_ratios is not None:
+        raise ValueError("clip_ratios requires clipped_rtn")
     if int(ssz_step) < 1:
         raise ValueError("ssz_step must be positive")
     ignore_rules = mq_adapter.resolve_ignore(
@@ -252,7 +262,9 @@ def build_quant_plan(
             ignore_rules.append(rule)
 
     plan = QuantPlan(
-        ignore=list(ignore_rules), weight_dtype=dtype,
+        ignore=list(ignore_rules),
+        weight_dtype=dtype,
+        clip_ratios=clip_ratios,
         ssz_keep_int4_codes=methods.get(4) == "ssz" and getattr(mq_adapter, "ssz_keep_int4_codes", False),
     )
 

@@ -11,9 +11,12 @@ from dataclasses import asdict, dataclass
 import torch
 
 from preprocess.fused_RTN.rtn import (
+    DEFAULT_CLIP_RATIOS,
+    clipped_rtn_channelwise,
     rtn_channelwise,
     rtn_channelwise_fp8,
     ssz_channelwise,
+    validate_clip_ratios,
 )
 
 
@@ -27,6 +30,7 @@ class QuantSpec:
     ssz_keep_codes: bool = False
     # The resident LightOp deployment has a BF16 GEMM epilogue.
     bf16_output: bool = False
+    clip_ratios: tuple[float, ...] | None = None
 
     def __post_init__(self):
         if self.bits not in (None, 4, 8):
@@ -35,8 +39,15 @@ class QuantSpec:
             raise ValueError(f"unsupported weight dtype: {self.weight_dtype}")
         if self.weight_dtype == "fp8" and self.bits not in (None, 8):
             raise ValueError("FP8 requires 8-bit weights")
-        if self.weight_method not in ("rtn", "ssz"):
+        if self.weight_method not in ("rtn", "ssz", "clipped_rtn"):
             raise ValueError(f"unsupported weight method: {self.weight_method}")
+        if self.weight_method == "clipped_rtn":
+            if self.bits != 4 or self.weight_dtype != "int8":
+                raise ValueError("clipped_rtn only supports integer W4")
+            ratios = DEFAULT_CLIP_RATIOS if self.clip_ratios is None else self.clip_ratios
+            object.__setattr__(self, "clip_ratios", validate_clip_ratios(ratios))
+        elif self.clip_ratios is not None:
+            raise ValueError("clip_ratios requires clipped_rtn")
         if int(self.ssz_step) < 1:
             raise ValueError("ssz_step must be positive")
         if self.weight_dtype == "fp8" and self.weight_method == "ssz":
@@ -51,6 +62,8 @@ class QuantSpec:
         fields = asdict(self)
         if not self.bf16_output:
             fields.pop("bf16_output")
+        if self.clip_ratios is None:
+            fields.pop("clip_ratios")
         return fields
 
     def ssz_codes_and_scale(self, tensor):
@@ -70,6 +83,10 @@ class QuantSpec:
             return rtn_channelwise_fp8(tensor, round_scale_bf16=self.round_scale_bf16)
         if self.weight_method == "ssz":
             return self.ssz_codes_and_scale(tensor)
+        if self.weight_method == "clipped_rtn":
+            return clipped_rtn_channelwise(
+                tensor, self.bits, round_scale_bf16=self.round_scale_bf16, clip_ratios=self.clip_ratios
+            )
         return rtn_channelwise(tensor, self.bits, round_scale_bf16=self.round_scale_bf16)
 
     @torch.no_grad()
@@ -107,6 +124,7 @@ class QuantSpec:
             weight_method=self.weight_method,
             ssz_step=self.ssz_step,
             ssz_keep_codes=self.ssz_keep_codes,
+            clip_ratios=self.clip_ratios,
         )
 
     @torch.no_grad()
@@ -165,6 +183,7 @@ def plan_specs(plan, round_scale_bf16):
             method_for(name),
             step_for(name),
             ssz_keep_codes=keep_int4 and bits == 4,
+            clip_ratios=getattr(plan, "clip_ratios", None) if method_for(name) == "clipped_rtn" else None,
         )
         for name, bits in plan.bits.items()
     }

@@ -67,6 +67,7 @@ def signature(ns, recipe, plan, weight_map, world_size, layout, round_scale_bf16
         "plan": _digest([plan.bits, plan.ignore, plan.weight_key,
                           plan.weight_methods, plan.ssz_steps]),
         "recipe": _digest(recipe),
+        **({"clip_ratios": list(plan.clip_ratios)} if getattr(plan, "clip_ratios", None) else {}),
         **({"ssz_keep_int4_codes": True, "ssz_stop": "no_improvement"}
            if getattr(plan, "ssz_keep_int4_codes", False) else {}),
         "act_stats": (
