@@ -1,0 +1,14 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# 对照 B。保持与 qwen4_35b_a3b_w4a8_rtn.yaml 一致的范围、布局和 A8。
+adapter: qwen3_8_flash_next  # 复用 Qwen4 融合专家映射。
+unpack_mxfp4: false          # 输入为原始 BF16。
+transforms: []               # 不引入 AWQ、SmoothQuant、QuaRot 或校准数据。
+fused:
+  main_w4_mtp_w8: true       # 主网路由专家 W4，MTP 路由专家 W8。
+  flex_on_globals: false     # 全局模块不执行 Flex。
+weight_quantization:
+  methods:
+    4: ssz                   # 按输出通道迭代更新 scale 与整数编码。
+    8: rtn                   # 其他量化模块使用与基线相同的 W8 RTN。
+  ssz_step: 10               # 正整数，迭代次数上限，可能提前收敛。设为 1 仍是一次 SSZ。

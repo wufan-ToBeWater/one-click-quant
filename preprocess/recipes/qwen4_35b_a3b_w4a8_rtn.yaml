@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# Qwen4-35B-A3B 的 W4A8 Direct RTN 基线。仅适用于 Qwen4-MoE 的 SlimQuant 布局。
+# 运行时配合 --bits 4 --activation-bits 8 --pack-format slimquant --no-round-scale-bf16
+# 更多设置和配方对照见同目录 recipe_reference.yaml。
+adapter: qwen3_8_flash_next  # Qwen4 和 Flash-Next 共用融合专家的变换映射。
+unpack_mxfp4: false          # 源权重已是 BF16，无需预先解包 MXFP4。
+transforms: []               # 不做旋转、AWQ 或 SmoothQuant，仅比较权重编码算法。
+fused:
+  main_w4_mtp_w8: true       # 主网路由专家 W4，MTP 路由专家 W8，其余遵循模型策略。
+  flex_on_globals: false     # 不向全局或 MTP 权重应用 Flex 变换，仍按计划量化。
+weight_quantization:
+  methods:
+    4: rtn                   # W4 按输出通道以 absmax/7 为 scale，就近取整。
+    8: rtn                   # 所有实验的 W8 都使用相同的 RTN。

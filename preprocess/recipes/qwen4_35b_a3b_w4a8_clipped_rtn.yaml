@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# 对照 C。保持与 qwen4_35b_a3b_w4a8_rtn.yaml 一致的范围、布局和 A8。
+adapter: qwen3_8_flash_next  # Qwen4-MoE 融合专家映射。
+unpack_mxfp4: false          # 原始 BF16 输入。
+transforms: []               # 仅比较 W4 量化，不引入校准或等价变换。
+fused:
+  main_w4_mtp_w8: true       # 主网 gate_up_proj 和 down_proj 为 W4，MTP 专家 W8。
+  flex_on_globals: false     # 不对全局或 MTP 权重执行 Flex。
+weight_quantization:
+  methods:
+    4: clipped_rtn           # 每个输出通道独立选择权重平方误差最小的 scale。
+    8: rtn                   # 保持 W8 与 RTN 基线一致。
+  # 以下是 absmax/7 的乘数，从 1 开始严格递减且大于 0。平局保留最先出现的解。
+  # [1.0] 等同于普通 RTN。扩展下界前请另设开发集，冻结后再做独立验证。
+  clip_ratios: [1.0, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70]

@@ -1,0 +1,132 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# preprocess 配方说明。未注释的字段构成可执行的 Qwen4-35B-A3B W4A8 Direct RTN 配方。
+# 所有可选项都以注释展示。先复制到新文件，再按实际模型选择性开启，不要取消全部注释。
+# 同级键只写一次。数字 4 和 8 是权重位宽，布尔值使用 true / false。
+#
+# 1. 模型和处理顺序
+adapter: qwen3_8_flash_next   # Qwen4-MoE / Flash-Next 的变换映射，识别融合专家与 PLE/MTP。
+# 其他预处理映射有 qwen3、deepseek_v2、deepseek_v3、kimi_k31_pro。
+# 映射决定哪些张量可以一起变换。能否读写 checkpoint、能否在线校准还要分别核对适配器。
+# 顶层 model 是 adapter 的历史别名，优先使用 adapter。
+unpack_mxfp4: false           # Qwen4 源为 BF16。独立浮点预处理遇到 MXFP4 源时才需要解包。
+# unpack_fp8: true            # 独立浮点预处理遇到受支持的 block FP8 源时，先解包成 BF16。
+# unpack_fp8_gpus: 8          # 独立 FP8 解包的设备数，未指定时沿用预处理并行度。
+# 上述源格式选项与最终导出的 --weight-dtype 不同。fused_RTN 按加载器按层读取。
+transforms: []                # 空列表关闭全部浮点变换，仍执行下面指定的权重量化。
+# transforms: [quarot, flex_awq_ssz, flex_smooth_quant]
+# 仅在支持的架构上使用。fused_RTN 先做离线 QuaRot，再按列表顺序执行 Flex。
+# 仅写同名配置块不会启动变换。更换前序变换时必须重新核对后续激活采集阶段。
+# compatibility: native       # 默认。modelslim 切换到部分参考搜索规则，不保证逐比特相同。
+# modelslim 模式要求真实激活，AWQ 需显式 qconfig。会覆盖部分参数，如步长 0.05、
+# 不截断搜索样本、关闭局部回退。下面 Flex 示例假设 native 模式。
+#
+# 2. fused_RTN 的模型策略
+fused:
+  main_w4_mtp_w8: true        # 仅 Qwen4-MoE SlimQuant W4A8。主网路由专家为 W4，MTP 专家为 W8。
+  flex_on_globals: false      # 全局/MTP bucket 不执行 Flex。false 仍会量化计划内的这些权重。
+# 配合原始 35B-A3B checkpoint，预期 40 层 × 2 个主网路由专家投影共 80 个 W4，
+# 另有 351 个 W8，合计 431 个量化模块。更换模型不能沿用此计数。
+#
+# 3. 最终权重量化方法
+weight_quantization:
+  methods:                    # 按最终计划已选定的位宽选择算法。这里不会把某个模块改成 4 位。
+    4: rtn                    # rtn / ssz / clipped_rtn 三选一。对照实验只改这一项及对应参数。
+    8: rtn                    # 整数 W8 可用 rtn 或 ssz。三组实验固定为 rtn。FP8 不支持 SSZ 或裁剪。
+  # ssz_step: 10              # W4 选 ssz 时可设置。默认上限 10，可提前收敛。设 1 仍做一次更新。
+  # clip_ratios: [1.0, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70]
+  # 只在 4: clipped_rtn 时设置，默认如上。必须从 1 开始，严格递减且大于 0。
+  # 每个输出通道试 scale = absmax/7 × ratio，用落盘精度比较权重平方误差。
+  # 平局保留先出现的解。[1.0] 用于复核 RTN 一致性。0.7 不表示删除 30% 的权重。
+# 顶层 weight_method 是旧简写。缺省 weight_quantization 时，可能继承顶层或
+# flex_awq_ssz.weight_method，未指定的位宽回落到 rtn。请显式写 methods 避免歧义。
+# 激活采用动态逐 token INT8，权重使用逐输出通道 scale。不要手动将 W4 scale 除以 16，
+# SlimQuant 打包器会处理高低半字节和存储 scale。GPTQ 需走独立入口。
+#
+# 4. QuaRot 可选字段。Qwen4 Hyper-Connection 没有全局旋转配对，当前实验保持关闭。
+# quarot:
+#   block_size: 32            # Hadamard 分块宽度，需与适配器指定的旋转维度兼容。-1 表示整块模式。
+#   seed: 1234                # 控制随机旋转，独立于激活采样种子和数据集种子。
+#   fuse_ln: true             # 旋转前把支持的归一化参数等价吸收到下游投影。
+#   local_only: false         # true 仅旋转适配器声明的连续线性层，不做全局残差旋转。
+#   rotate_ov: false          # true 启用可配对的 V/O 旋转，GQA 与 MLA 要核对头分组和布局。
+#   rot_step: 1               # 仅移位式分块旋转使用，控制迭代步数。
+#   shift: 16                 # 每次移位的通道数。
+#   modelslim: false          # 选择参考 Hadamard 构造规则。部分非二次幂维度需参考矩阵文件。
+#   export_extra_info: true   # 独立预处理可导出旋转辅助信息。
+#   online: false             # true 需要部署时安装输入旋转钩子，fused_RTN 不接受在线旋转。
+#   max_tp_size: 4            # 在线旋转的 TP 上限，要求 2 的幂，且须满足投影和头数整除约束。
+#   down_proj_online_layers: []  # 需要在线补偿的 down 投影层号，从 0 开始。
+#   max_layers: 2             # 独立预处理调试上限。fused_RTN 和完整模型交付禁止截断旋转范围。
+#   max_experts: 4            # 同上，仅限调试。
+#
+# 5. Flex AWQ。启用时将 flex_awq_ssz 加入 transforms。名称中的 ssz 不决定最终编码。
+# flex_awq_ssz:
+#   enable_subgraph_type: [up-down]   # 默认沿 up 行和 down 列做相反缩放，不直接改 gate 半区。
+#   include:                         # 种子模块名，可用通配符。缺省覆盖启用类型，空列表不选常规子图。
+#     - model.language_model.layers.*.mlp.experts.gate_up_proj
+#     - model.language_model.layers.*.mlp.shared_expert.up_proj
+#   exclude: []                       # 排除命中依赖组，避免只补偿其中一端。
+#   use_calib_acts: true               # 默认 false 使用权重代理。true 需要真实样本，只有最大值向量不够。
+#   min_calib_tokens: 8                # 默认 1。专家有效 token 少于此值时按 calib_missing 处理。
+#   calib_missing: skip                # error 默认报错，skip 跳过缩放仍量化，proxy 明确允许代理。
+#   search_statistic: abs_max          # 搜索候选用的激活统计，可用 abs_max 或 abs_mean。
+#   scale_statistic: abs_mean          # 实际吸收时的统计，旧别名 act_statistic。不同统计会重算最终误差。
+#   search_step: 0.1                   # 系数搜索网格的步长。步长越小，搜索通常越慢。
+#   alpha: 0.5                         # 可选固定激活指数。希望搜索时省略本项。
+#   beta: 0                            # AWQ 固定为 0。
+#   max_search_tokens: 2048            # 最多参与评分的保留样本数，0 使用全部保留样本。
+#   search_chunk_rows: 256             # 每次参与重构评分的输出行数，降低可减小临时显存。
+#   fallback_if_worse: true            # 默认 false。局部重构变差时采用单位缩放，仍须整模验收。
+#   weight_bits: 4                     # 无部署计划时用于搜索的默认位宽。
+#   weight_method: rtn                 # 无计划时的搜索方法，也可能被旧配方继承为打包方法。
+#   ssz_step: 10                       # SSZ 搜索迭代上限。最终算法请显式写在 weight_quantization。
+#   qconfig:                           # 显式覆盖 AWQ 搜索量化器，不修改最终打包计划。
+#     act: {dtype: int8, scope: per_token, symmetric: true, method: minmax}
+#     weight: {dtype: int4, scope: per_channel, symmetric: true, method: ssz, ext: {step: 10}}
+#   # dtype 为 int4/int8 权重，scope 为 per_channel，symmetric 需为 true。
+#   # method 用 minmax 对应 RTN，或 ssz 配 ext.step。qconfig 中省略 act 表示按浮点激活搜索。
+#
+# 6. Flex SmoothQuant。与 AWQ 共用 include、exclude、真实校准、样本预算和局部回退字段。
+# flex_smooth_quant:
+#   enable_subgraph_type: [norm-linear, linear-linear]  # 原生默认。按映射可选 up-down、ov。
+#   include: [mtp.pre_fc_norm_embedding, mtp.pre_fc_norm_hidden]
+#   # 上述 Qwen4 示例只作用于 MTP，需要同时开启 fused.flex_on_globals。
+#   # 关闭 MTP 的文本推理无法评估这项 Smooth 的收益。
+#   use_calib_acts: true
+#   min_calib_tokens: 8
+#   calib_missing: error
+#   scale_statistic: abs_max          # 使用通道最大绝对值，默认 abs_max。
+#   search_use_plan: true             # 默认 false。true 按实际混合位宽计划模拟，保留浮点消费者。
+#   search_weight_bits: 8             # 不使用最终计划时的搜索位宽，默认 W8。
+#   search_step: 0.1                  # 缩放参数的搜索步长。
+#   max_search_consumers: 8           # 共享 Norm 评分使用的分支数上限，0 为全部。补偿覆盖全部依赖。
+#   max_search_tokens: 2048
+#   search_chunk_rows: 256
+#   fallback_if_worse: true
+#   alpha: 0.5                        # 固定激活指数，可省略以搜索。
+#   beta: 0.5                         # 固定权重指数，可省略以搜索。候选尺度形如 A^alpha / W^beta。
+#   group_method: mean                # OV 共享头的尺度聚合，可选 mean 或 max。
+#   nonfusion_include: []             # 非融合目标需要运行时反向补偿，不能直接用静态权重交付。
+#   nonfusion_runtime_hook: true      # 需同时提供真实的 nonfusion_scale_sink。
+#
+# 7. 以下是命令行选项，不是 YAML 字段。在仓库根目录先检查真实计划。
+# python -m preprocess.fused_RTN --model "$MODEL" --save-dir "$OUT" \
+#   --preprocess-recipe preprocess/recipes/recipe_reference.yaml \
+#   --bits 4 --activation-bits 8 --pack-format slimquant --no-round-scale-bf16 \
+#   --ep-layout layer --expert-chunk-size 32 --device cpu --dry-run --quant-plan-out "$PLAN"
+# --bits 是默认权重位宽。--activation-bits 8 是动态 A8。--no-round-scale-bf16 保留 FP32 scale。
+# --ep-layout layer 按层分配进程。--expert-chunk-size 32 每次读取 32 个主网路由专家，0 关闭。
+# 分块只适用于裸三维 Qwen 浮点专家，支持下面三组方法、up-down AWQ 和 MTP-only Smooth。
+# 分块不与 --calib-data、专家 EP、QuaRot 组合。需要真实激活时传匹配阶段和计划的 --act-stats。
+# --calib-data 是量化过程中的在线采样，需前向适配器，与 --act-stats 互斥。
+# --protect 最高优先级保留，--ignore 排除量化，--force_int8 指定 W8。使用后重新核对范围。
+# --dry-run 只生成计划。正式执行时去掉 --dry-run 和 --quant-plan-out，改用 --device cuda。
+# --resume 从首次打包就打开，配方、源模型、计划、并行或分块变化时改用新输出目录。
+# 每次核对 quant_specs，尤其是 bits、weight_method、round_scale_bf16 和 clip_ratios。
+#
+# 8. 三组实验入口。其余模型请沿用各自的专用配方。
+# qwen4_35b_a3b_w4a8_rtn.yaml          无变换 + RTN，作为对照 A
+# qwen4_35b_a3b_w4a8_ssz.yaml          无变换 + SSZ，作为对照 B
+# qwen4_35b_a3b_w4a8_clipped_rtn.yaml  无变换 + 裁剪 RTN，作为对照 C

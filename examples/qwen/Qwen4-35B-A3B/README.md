@@ -97,3 +97,63 @@ bash examples/qwen/Qwen4-35B-A3B/run-qwen4-35b-a3b-moe-quant-w4a8-slimquant.sh \
 | **`qwen4_35b_a3b_fp8.yaml`** | FP8 CT 默认（关闭 Flex/Smooth） | `[]` | 是（≈431；adapter 默认） |
 
 Qwen4-MoE 的 PLE/MTP 扩展由 checkpoint adapter 默认开启（Flash-Next / `qwen4_exp` 仍保持 Mixed-w4a8 的 BF16 忽略集）。若要回退那 5 个模块为 BF16，用 `--ignore`。QuaRot 对 Qwen4 HC 不可用，默认不启用。
+
+## W4A8 SlimQuant 权重量化对照
+
+对照实验使用同一份 BF16 源。主网路由专家的 `gate_up_proj`、`down_proj` 使用 W4，MTP 专家和其他 W8 目标固定 RTN。全部关闭浮点变换，不读取校准激活。只有 W4 的算法和对应搜索参数发生变化。
+
+| 方法 | 配方 | 设置 |
+|---|---|---|
+| A · Direct RTN | [rtn](../../../preprocess/recipes/qwen4_35b_a3b_w4a8_rtn.yaml) | 每个输出通道用 absmax / 7 |
+| B · SSZ | [ssz](../../../preprocess/recipes/qwen4_35b_a3b_w4a8_ssz.yaml) | 每通道最多迭代 10 次 |
+| C · Clipping RTN | [clipped_rtn](../../../preprocess/recipes/qwen4_35b_a3b_w4a8_clipped_rtn.yaml) | 在 1.00 至 0.70 的 7 个候选中按行选择最小重构误差 |
+
+[完整 YAML 注释](../../../preprocess/recipes/recipe_reference.yaml)可直接用于 A 组。以下命令在仓库根目录运行。将 MODEL 和 RUN 指向本地 BF16 源和全新实验目录。每个方法都需独立输出目录。准备足够空间存放三份完整 checkpoint。
+
+```bash
+set -euo pipefail
+: "${MODEL:?set MODEL to the source directory}" "${RUN:?set RUN to a fresh experiment directory}"
+mkdir -p "$RUN"
+common=(--model "$MODEL" --bits 4 --activation-bits 8 --pack-format slimquant
+        --no-round-scale-bf16 --ep-layout layer --layer-budget-gb 4 --expert-chunk-size 32)
+for method in rtn ssz clipped_rtn; do
+  recipe="preprocess/recipes/qwen4_35b_a3b_w4a8_${method}.yaml"
+  python -m preprocess.fused_RTN "${common[@]}" --preprocess-recipe "$recipe" \
+    --save-dir "$RUN/pack-$method" --device cpu --dry-run \
+    --quant-plan-out "$RUN/$method.plan.json" > "$RUN/$method.dry.json"
+done
+python - "$RUN" <<'PY'
+import json, sys
+from pathlib import Path
+scope = None
+for method in ("rtn", "ssz", "clipped_rtn"):
+    data = json.loads((Path(sys.argv[1]) / f"{method}.dry.json").read_text())
+    assert data["bits"] == {"4": 80, "8": 351} and data["transforms"] == []
+    specs = data["quant_specs"]
+    bits = {name: spec["bits"] for name, spec in specs.items()}
+    assert scope is None or scope == bits
+    scope = bits
+    for name, spec in specs.items():
+        expected = method if spec["bits"] == 4 else "rtn"
+        assert spec["weight_method"] == expected and not spec["round_scale_bf16"], name
+    print(method, data["bits"])
+PY
+```
+
+确认范围后，在同一 shell 中使用三张可用的计算卡顺序执行。若调整卡数，同步修改检查和启动参数。首次运行即启用断点恢复。不同配方或并行设置不要复用目录。
+
+```bash
+python -c 'import torch; assert torch.cuda.is_available() and torch.cuda.device_count() >= 3'
+for method in rtn ssz clipped_rtn; do
+  recipe="preprocess/recipes/qwen4_35b_a3b_w4a8_${method}.yaml"
+  torchrun --standalone --nproc-per-node=3 -m preprocess.fused_RTN "${common[@]}" \
+    --preprocess-recipe "$recipe" --save-dir "$RUN/pack-$method" --device cuda --resume
+done
+python examples/qwen/Qwen4-35B-A3B/compare_w4a8_weights.py --source "$MODEL" \
+  --rtn "$RUN/pack-rtn" --ssz "$RUN/pack-ssz" --clipped-rtn "$RUN/pack-clipped_rtn" \
+  > "$RUN/weight_mse.json"
+```
+
+检查每份包的 `verify_packed OK`、1,897 个张量和配置。对照工具读取完整的非 W4 张量检查相等性，默认抽取第 0、9、19、29、39 层的 0、85、170、255 号专家，在 FP32 中还原并分别统计 gate、up、down 的权重 MSE。可以用 `--layers` 和 `--experts` 更改样本。
+
+最终选择再用与开发集隔离的 token 窗口，对 BF16 和三份重载包计算 PPL、KL、Top-1 及配对置信区间。实际后端使用相同的输入、TP 布局与内核。预填充对数概率、生成任务精度和 MTP 验收分别报告。单看权重 MSE 或打包成功不足以决定默认配方。
